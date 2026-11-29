@@ -80,6 +80,7 @@ SEASON_OPTIONS = {
 }
 
 DISCRETE_METRICS = {"3PM", "STL", "BLK", "STOCKS", "TOV"}
+SCORING_PACE_METRICS = {"PTS", "PRA", "PR", "PA", "3PM"}
 
 ODDS_MARKET_MAP = {
     "player_points": ("PTS", "Puntos (PTS)"),
@@ -186,8 +187,7 @@ def _safe_float(val) -> float:
 def ensure_derived_gamelog_columns(df: pd.DataFrame) -> pd.DataFrame:
     """
     Garantiza que todas las columnas derivadas (Uso_36m, Oponente, Descanso,
-    PRA, PR, PA, RA, STOCKS, DD, TD) existan en el DataFrame del Game Log,
-    incluso si proviene de una caché previa.
+    PRA, PR, PA, RA, STOCKS, DD, TD) existan en el DataFrame del Game Log.
     """
     if df is None or df.empty:
         return pd.DataFrame() if df is None else df
@@ -265,7 +265,7 @@ def ensure_derived_gamelog_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------
-# EXTRACCIÓN DE DATOS ESPN (EQUIPOS, LESIONES, DEFENSA/PACE, PARTIDOS)
+# EXTRACCIÓN DE DATOS ESPN (EQUIPOS, LESIONES, DEFENSA/PACE, CALENDARIO)
 # ---------------------------------------------------------
 @st.cache_data(ttl=3600)
 def fetch_nba_teams() -> list[dict]:
@@ -497,6 +497,7 @@ def fetch_scoreboard_by_date(date_yyyymmdd: str) -> list[dict]:
             {
                 "event_id": event_id,
                 "date_yyyymmdd": date_yyyymmdd,
+                "date_str": f"{date_yyyymmdd[:4]}-{date_yyyymmdd[4:6]}-{date_yyyymmdd[6:8]}",
                 "state": state,
                 "status_detail": short_detail,
                 "matchup": f"{away_abbr} @ {home_abbr}",
@@ -515,6 +516,96 @@ def fetch_scoreboard_by_date(date_yyyymmdd: str) -> list[dict]:
             }
         )
     return games
+
+
+@st.cache_data(ttl=600)
+def fetch_team_next_game(team_id: str, season: int) -> dict | None:
+    """
+    Detecta automáticamente el próximo partido oficial (o en vivo) de un equipo
+    desde su calendario completo en ESPN, cruzando cuotas Vegas si ya están abiertas.
+    """
+    url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/schedule"
+    try:
+        resp = requests.get(url, params={"season": season}, headers=HEADERS, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException:
+        return None
+
+    upcoming_candidates = []
+    for event in data.get("events", []):
+        comps = event.get("competitions", [])
+        if not comps:
+            continue
+        comp = comps[0]
+        state = comp.get("status", {}).get("type", {}).get("state", "pre")
+        if state not in {"pre", "in"}:
+            continue
+
+        raw_date = event.get("date", "")
+        try:
+            dt_utc = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+            dt_et = dt_utc.astimezone(NBA_TZ)
+            date_yyyymmdd = dt_et.strftime("%Y%m%d")
+            date_str = dt_et.strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+
+        competitors = comp.get("competitors", [])
+        if len(competitors) < 2:
+            continue
+
+        home = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
+        away = next((c for c in competitors if c.get("homeAway") == "away"), competitors[1])
+
+        home_t = home.get("team", {})
+        away_t = away.get("team", {})
+        home_abbr = home_t.get("abbreviation", "LOC")
+        away_abbr = away_t.get("abbreviation", "VIS")
+        short_detail = comp.get("status", {}).get("type", {}).get("shortDetail", "Programado")
+
+        upcoming_candidates.append(
+            {
+                "sort_ts": dt_utc.timestamp(),
+                "event_id": str(event.get("id", "")),
+                "date_yyyymmdd": date_yyyymmdd,
+                "date_str": date_str,
+                "state": state,
+                "status_detail": short_detail,
+                "matchup": f"{away_abbr} @ {home_abbr}",
+                "label": f"{away_abbr} @ {home_abbr}  •  {short_detail}",
+                "home_id": str(home_t.get("id", "")),
+                "home_name": home_t.get("displayName", home_abbr),
+                "home_abbr": home_abbr,
+                "home_logo": home_t.get("logos", [{}])[0].get("href", "") if home_t.get("logos") else "",
+                "away_id": str(away_t.get("id", "")),
+                "away_name": away_t.get("displayName", away_abbr),
+                "away_abbr": away_abbr,
+                "away_logo": away_t.get("logos", [{}])[0].get("href", "") if away_t.get("logos") else "",
+                "over_under": None,
+                "spread": None,
+                "odds_details": "",
+            }
+        )
+
+    if not upcoming_candidates:
+        return None
+
+    upcoming_candidates.sort(key=lambda x: x["sort_ts"])
+    next_g = upcoming_candidates[0]
+
+    # Enriquecer con líneas Vegas desde el scoreboard de esa fecha
+    sb_games = fetch_scoreboard_by_date(next_g["date_yyyymmdd"])
+    for sbg in sb_games:
+        if sbg["event_id"] == next_g["event_id"] or (
+            sbg["home_id"] == next_g["home_id"] and sbg["away_id"] == next_g["away_id"]
+        ):
+            next_g["over_under"] = sbg.get("over_under")
+            next_g["spread"] = sbg.get("spread")
+            next_g["odds_details"] = sbg.get("odds_details", "")
+            break
+
+    return next_g
 
 
 def _fetch_roster_raw(team_id: str) -> list[dict]:
@@ -662,7 +753,7 @@ def _fetch_gamelog_raw(athlete_id: str, season: int) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=900)
-def fetch_player_gamelog(athlete_id: str, season: int, _schema_v: int = 2) -> pd.DataFrame:
+def fetch_player_gamelog(athlete_id: str, season: int, _schema_v: int = 3) -> pd.DataFrame:
     """Descarga y normaliza el registro juego por juego (Game Log) del jugador."""
     return ensure_derived_gamelog_columns(_fetch_gamelog_raw(athlete_id, season))
 
@@ -717,6 +808,186 @@ def _fetch_live_boxscore_raw(event_id: str) -> dict[str, dict]:
     return live_map
 
 
+# ---------------------------------------------------------
+# MOTOR DE AJUSTE AUTOMÁTICO PARA EL PRÓXIMO PARTIDO
+# ---------------------------------------------------------
+def compute_next_game_contextual_projection(
+    df_full: pd.DataFrame,
+    player_id: str,
+    team_id: str,
+    roster: list[dict],
+    injuries_global: dict,
+    def_profiles_global: dict,
+    next_game_ctx: dict | None,
+    weight_recent: float = 0.40,
+    season: int = 2027,
+) -> dict:
+    """
+    Calcula automáticamente los factores contextuales reales del próximo partido:
+    1. Localía (Local vs. Visitante real del próximo encuentro)
+    2. Defensa y Ritmo (Pace) del rival
+    3. Descanso y fatiga Back-to-Back (0d vs 1d vs 2+d)
+    4. Compañeros de rotación confirmados como OUT (Usage Bump)
+    5. Total Vegas (Over/Under) y riesgo de paliza (Blowout Spread)
+    """
+    metrics_list = ["MIN", "PTS", "REB", "AST", "3PM", "PRA", "PR", "PA", "RA", "STL", "BLK", "STOCKS"]
+    base_means: dict[str, float] = {}
+    for m in metrics_list:
+        s_all = df_full[m].astype(float)
+        s_l10 = s_all.head(10)
+        base_means[m] = (1.0 - weight_recent) * float(s_all.mean()) + weight_recent * float(s_l10.mean())
+
+    if not next_game_ctx:
+        return {
+            "has_context": False,
+            "multipliers": {m: 1.0 for m in metrics_list},
+            "base_means": base_means,
+            "adj_means": {m: round(base_means[m], 1) for m in metrics_list},
+            "recommended_minutes": round(float(np.clip(base_means["MIN"], 8.0, 44.0)), 1),
+            "rest_tag": "N/D",
+            "factor_notes": ["Sin partido próximo confirmado en calendario para aplicar ajuste contextual."],
+        }
+
+    is_home = team_id == next_game_ctx["home_id"]
+    opp_abbr = next_game_ctx["away_abbr"] if is_home else next_game_ctx["home_abbr"]
+    loc_label = "Local" if is_home else "Visitante"
+    factor_notes: list[str] = []
+
+    # 1. Factor de Localía (mezcla conservadora 25% con el split histórico en esa condición)
+    loc_mult: dict[str, float] = {m: 1.0 for m in metrics_list}
+    df_loc = df_full[df_full["Localía"] == loc_label]
+    if len(df_loc) >= 3:
+        for m in metrics_list:
+            if base_means[m] > 0.2:
+                ratio = float(df_loc[m].mean()) / base_means[m]
+                loc_mult[m] = float(np.clip(1.0 + 0.25 * (ratio - 1.0), 0.94, 1.06))
+        pra_loc_pct = (loc_mult["PRA"] - 1.0) * 100.0
+        factor_notes.append(f"📍 **Localía ({loc_label}):** {pra_loc_pct:+.1f}% PRA según split histórico ({len(df_loc)} PJ)")
+
+    # 2. Factor Defensa y Ritmo (Pace) del Rival
+    opp_prof = def_profiles_global.get(opp_abbr, {})
+    opp_raw_factor = float(opp_prof.get("adj_factor", 1.0)) if opp_prof else 1.0
+    opp_mult: dict[str, float] = {}
+    for m in metrics_list:
+        if m == "MIN":
+            opp_mult[m] = 1.0
+        elif m in SCORING_PACE_METRICS:
+            opp_mult[m] = opp_raw_factor
+        else:
+            opp_mult[m] = 1.0 + 0.50 * (opp_raw_factor - 1.0)
+
+    if opp_prof:
+        factor_notes.append(
+            f"🛡️ **Rival ({opp_abbr} — Def #{opp_prof.get('def_rank', '?')} / Pace #{opp_prof.get('pace_rank', '?')}):** "
+            f"{(opp_raw_factor - 1.0) * 100.0:+.1f}% en anotación/ritmo"
+        )
+
+    # 3. Factor de Descanso / Back-to-Back
+    last_dt = pd.to_datetime(df_full.iloc[0]["Fecha"], errors="coerce")
+    next_dt = pd.to_datetime(next_game_ctx.get("date_str"), errors="coerce")
+    if pd.notna(last_dt) and pd.notna(next_dt):
+        rest_days = max(0, int((next_dt - last_dt).days) - 1)
+    else:
+        rest_days = 1
+
+    if rest_days == 0:
+        rest_tag = "0d (Back-to-Back)"
+        rest_f = 0.96
+        factor_notes.append("🔋 **Fatiga Back-to-Back (0d descanso):** -4.0% ajuste por carga física")
+    elif rest_days == 1:
+        rest_tag = "1d (Normal)"
+        rest_f = 1.00
+        factor_notes.append("🔋 **Descanso Normal (1d):** 0.0% (sin penalización)")
+    else:
+        rest_tag = "2+d (Descansado)"
+        rest_f = 1.015
+        factor_notes.append("🔋 **Piernas Frescas (2+d descanso):** +1.5% recuperación")
+
+    # 4. Factor de Compañeros Confirmados OUT (Usage Bump automático)
+    usage_mult: dict[str, float] = {m: 1.0 for m in metrics_list}
+    out_mates = []
+    for mate in roster:
+        if mate["id"] == player_id:
+            continue
+        minj = lookup_player_injury(injuries_global, mate["id"], mate["name"])
+        if minj and minj["severity"] == "out":
+            out_mates.append(mate)
+
+    if out_mates:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            tm_logs = list(ex.map(lambda m: _fetch_gamelog_raw(m["id"], season), out_mates[:4]))
+
+        impactful_outs = []
+        for mate, df_tm in zip(out_mates[:4], tm_logs):
+            if not df_tm.empty and float(df_tm["MIN"].mean()) >= 20.0:
+                impactful_outs.append((mate, df_tm, float(df_tm["MIN"].mean())))
+
+        impactful_outs.sort(key=lambda x: x[2], reverse=True)
+        for mate, df_tm, tm_mins in impactful_outs[:2]:
+            tm_dates = set(df_tm["Fecha"].tolist())
+            df_without = df_full[~df_full["Fecha"].isin(tm_dates)]
+            df_with = df_full[df_full["Fecha"].isin(tm_dates)]
+
+            if len(df_without) >= 2 and len(df_with) >= 2:
+                for m in metrics_list:
+                    w_in = float(df_with[m].mean())
+                    w_out = float(df_without[m].mean())
+                    if w_in > 0.2:
+                        emp_ratio = w_out / w_in
+                        blended_bump = float(np.clip(1.0 + 0.50 * (emp_ratio - 1.0), 0.96, 1.15))
+                        usage_mult[m] *= blended_bump
+                bump_pct = (usage_mult["PRA"] - 1.0) * 100.0
+                factor_notes.append(
+                    f"🚑 **Baja de {mate['name']} (OUT, {tm_mins:.0f}m):** {bump_pct:+.1f}% PRA histórico sin él ({len(df_without)} PJ)"
+                )
+            elif tm_mins >= 26.0:
+                for m in ["MIN", "PTS", "AST", "PRA", "PR", "PA"]:
+                    usage_mult[m] *= 1.03
+                factor_notes.append(
+                    f"🚑 **Baja de {mate['name']} (OUT, {tm_mins:.0f}m):** +3.0% redistribución teórica de uso"
+                )
+
+    # 5. Factor Vegas (Total O/U y Riesgo de Paliza / Blowout)
+    vegas_mult: dict[str, float] = {m: 1.0 for m in metrics_list}
+    ou_val = next_game_ctx.get("over_under")
+    sp_val = next_game_ctx.get("spread")
+
+    if ou_val and ou_val > 180.0:
+        ou_ratio = float(np.clip(ou_val / 226.0, 0.96, 1.05))
+        for m in metrics_list:
+            if m != "MIN":
+                vegas_mult[m] *= ou_ratio
+        factor_notes.append(f"🎰 **Total Vegas ({ou_val} pts):** {(ou_ratio - 1.0) * 100.0:+.1f}% volumen esperado")
+
+    if sp_val is not None and abs(sp_val) >= 14.0 and base_means["MIN"] >= 28.0:
+        for m in metrics_list:
+            vegas_mult[m] *= 0.97
+        factor_notes.append(f"🚨 **Riesgo de Paliza (Spread {sp_val:+.1f}):** -3.0% cautela por posible descanso en 4° cuarto")
+
+    # Combinar multiplicadores y acotar de forma segura
+    total_multipliers: dict[str, float] = {}
+    adj_means: dict[str, float] = {}
+    for m in metrics_list:
+        raw_mult = loc_mult[m] * opp_mult[m] * rest_f * usage_mult[m] * vegas_mult[m]
+        clipped_mult = float(np.clip(raw_mult, 0.82, 1.25))
+        total_multipliers[m] = round(clipped_mult, 4)
+        adj_means[m] = round(base_means[m] * clipped_mult, 1)
+
+    rec_mins = round(float(np.clip(adj_means["MIN"], 8.0, 44.0)), 1)
+
+    return {
+        "has_context": True,
+        "opponent_abbr": opp_abbr,
+        "loc_label": loc_label,
+        "rest_tag": rest_tag,
+        "multipliers": total_multipliers,
+        "base_means": base_means,
+        "adj_means": adj_means,
+        "recommended_minutes": rec_mins,
+        "factor_notes": factor_notes,
+    }
+
+
 @st.cache_data(ttl=300)
 def build_daily_pra_board(
     date_yyyymmdd: str,
@@ -726,7 +997,7 @@ def build_daily_pra_board(
 ) -> pd.DataFrame:
     """
     Construye el tablero consolidado de jugadores y métricas PRA para los partidos
-    de una fecha determinada, incluyendo estado de lesiones y datos en vivo/finales.
+    de una fecha determinada, aplicando ajuste por rival, descanso B2B y estado físico.
     """
     all_games = fetch_scoreboard_by_date(date_yyyymmdd)
     if not all_games:
@@ -737,6 +1008,7 @@ def build_daily_pra_board(
         return pd.DataFrame()
 
     injuries_idx = fetch_nba_injuries()
+    def_profiles = fetch_team_defensive_profiles()
 
     active_event_ids = [g["event_id"] for g in target_games if g["state"] in {"in", "post"}]
     live_stats_by_player: dict[str, dict] = {}
@@ -758,6 +1030,7 @@ def build_daily_pra_board(
                 "team_id": g["away_id"],
                 "team_abbr": g["away_abbr"],
                 "team_name": g["away_name"],
+                "opp_abbr": g["home_abbr"],
                 "matchup": g["matchup"],
                 "game_state": g["state"],
                 "status_badge": state_badge,
@@ -768,6 +1041,7 @@ def build_daily_pra_board(
                 "team_id": g["home_id"],
                 "team_abbr": g["home_abbr"],
                 "team_name": g["home_name"],
+                "opp_abbr": g["away_abbr"],
                 "matchup": g["matchup"],
                 "game_state": g["state"],
                 "status_badge": state_badge,
@@ -796,6 +1070,8 @@ def build_daily_pra_board(
         for pid, df_gl in zip(unique_player_ids, gl_results):
             gamelogs_by_player[pid] = df_gl
 
+    target_dt = pd.to_datetime(f"{date_yyyymmdd[:4]}-{date_yyyymmdd[4:6]}-{date_yyyymmdd[6:8]}", errors="coerce")
+
     rows = []
     for p in player_entries:
         pid = p["id"]
@@ -806,6 +1082,9 @@ def build_daily_pra_board(
         health_label = inj_info["tag"] if inj_info else "🟢 Activo"
         is_out = bool(inj_info and inj_info["severity"] == "out")
 
+        opp_prof = def_profiles.get(p["opp_abbr"], {})
+        opp_factor = float(opp_prof.get("adj_factor", 1.0)) if opp_prof else 1.0
+
         if not df_gl.empty:
             games_played = len(df_gl)
             min_avg = round(float(df_gl["MIN"].mean()), 1)
@@ -814,13 +1093,22 @@ def build_daily_pra_board(
             ast_avg = round(float(df_gl["AST"].mean()), 1)
             tpm_avg = round(float(df_gl["3PM"].mean()), 1)
 
+            # Verificar fatiga B2B respecto a la fecha del tablero
+            last_g_dt = pd.to_datetime(df_gl.iloc[0]["Fecha"], errors="coerce")
+            if pd.notna(last_g_dt) and pd.notna(target_dt):
+                r_days = int((target_dt - last_g_dt).days) - 1
+                rest_factor = 0.96 if r_days == 0 else (1.015 if r_days >= 2 else 1.0)
+            else:
+                rest_factor = 1.0
+
             pra_series = df_gl["PRA"].astype(float)
             pra_all = float(pra_series.mean())
             pra_l10 = float(pra_series.head(10).mean())
             pra_l5 = float(pra_series.head(5).mean())
             pra_std = _get_effective_std(pra_series, pra_all)
 
-            pra_proj = (1 - weight_recent) * pra_all + weight_recent * pra_l10
+            pra_base = (1 - weight_recent) * pra_all + weight_recent * pra_l10
+            pra_proj = pra_base * opp_factor * rest_factor
             pra_floor = max(0.0, float(norm.ppf(0.25, loc=pra_proj, scale=pra_std)))
 
             diff_l5 = pra_l5 - pra_all
@@ -864,7 +1152,7 @@ def build_daily_pra_board(
                 "MIN": min_avg,
                 "PRA Partido (Vivo/Final)": live_pra_val,
                 "Detalle Partido": live_detail,
-                "PRA Proyectado": round(pra_proj, 1),
+                "PRA Próx. Partido": round(pra_proj, 1),
                 "PRA Temp.": round(pra_all, 1),
                 "PRA L10": round(pra_l10, 1),
                 "PRA L5": round(pra_l5, 1),
@@ -882,7 +1170,7 @@ def build_daily_pra_board(
         return df_board
 
     df_board = df_board.sort_values(
-        by=["PRA Partido (Vivo/Final)", "PRA Proyectado", "PRA Temp."],
+        by=["PRA Partido (Vivo/Final)", "PRA Próx. Partido", "PRA Temp."],
         ascending=[False, False, False],
         na_position="last",
     ).reset_index(drop=True)
@@ -895,7 +1183,7 @@ def build_daily_pra_board(
 @st.cache_data(ttl=1800)
 def fetch_odds_api_events(api_key: str) -> tuple[list[dict], str | None]:
     """Lista los partidos próximos en The Odds API para localizar el event_id."""
-    url = "https://api.the-odds-api.com/v4/sports/basketball_nba/events"
+    url = "https://api.the-odds-api.com/v4/sports/basketball/nba/events"
     try:
         resp = requests.get(url, params={"apiKey": api_key}, timeout=15)
         if resp.status_code == 401:
@@ -912,7 +1200,7 @@ def fetch_odds_api_events(api_key: str) -> tuple[list[dict], str | None]:
 @st.cache_data(ttl=1800)
 def fetch_event_player_props(api_key: str, event_id: str, regions: str = "us,eu") -> tuple[dict, str]:
     """Descarga cuotas de Player Props de un partido específico."""
-    url = f"https://api.the-odds-api.com/v4/sports/basketball_nba/events/{event_id}/odds"
+    url = f"https://api.the-odds-api.com/v4/sports/basketball/nba/events/{event_id}/odds"
     markets_str = ",".join(ODDS_MARKET_MAP.keys())
     params = {
         "apiKey": api_key,
@@ -935,10 +1223,11 @@ def parse_and_scan_player_odds(
     player_name: str,
     df_player: pd.DataFrame,
     weight_recent: float = 0.40,
+    multipliers_map: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """
     Cruza todas las cuotas extraídas de las casas de apuestas para el jugador
-    contra las probabilidades del modelo estadístico y calcula probabilidades No-Vig.
+    contra las probabilidades del modelo estadístico ajustado al próximo partido.
     """
     target_norm = _normalize_text(player_name)
     bookmakers = event_odds_json.get("bookmakers", [])
@@ -954,6 +1243,8 @@ def parse_and_scan_player_odds(
             if metric_col not in df_player.columns:
                 continue
 
+            mult = multipliers_map.get(metric_col, 1.0) if multipliers_map else 1.0
+
             paired_lines: dict[float, dict[str, float]] = {}
             for outcome in mkt.get("outcomes", []):
                 desc_norm = _normalize_text(outcome.get("description", ""))
@@ -968,7 +1259,11 @@ def parse_and_scan_player_odds(
 
             for line_val, sides_dict in paired_lines.items():
                 sim = calculate_prop_probabilities(
-                    df_player, metric_col, line_val, weight_recent=weight_recent
+                    df_player,
+                    metric_col,
+                    line_val,
+                    weight_recent=weight_recent,
+                    context_multiplier=mult,
                 )
 
                 has_both = ("Over" in sides_dict) and ("Under" in sides_dict)
@@ -1007,6 +1302,7 @@ def parse_and_scan_player_odds(
                             "Casa": book_title,
                             "Mercado": metric_label,
                             "Selección": f"{side} {line_val}",
+                            "Proy. Modelo": sim["projected_mean"],
                             "Cuota Casa": round(odds_val, 2),
                             "Cuota Justa": fair_odds,
                             "Prob. Modelo (%)": model_prob,
@@ -1039,11 +1335,15 @@ def _get_effective_std(series: pd.Series, mean_val: float) -> float:
 
 
 def calculate_prop_probabilities(
-    df: pd.DataFrame, metric: str, line: float, weight_recent: float = 0.40
+    df: pd.DataFrame,
+    metric: str,
+    line: float,
+    weight_recent: float = 0.40,
+    context_multiplier: float = 1.0,
 ) -> dict:
     """
     Calcula Hit Rates históricos y probabilidades estimadas (Normal y Poisson)
-    combinando el rendimiento de toda la temporada con la forma reciente (últimos 10).
+    combinando el rendimiento de toda la temporada, forma reciente y ajuste del próximo partido.
     """
     series_all = df[metric].astype(float)
     series_l10 = series_all.head(10)
@@ -1054,7 +1354,8 @@ def calculate_prop_probabilities(
     mean_l10 = float(series_l10.mean())
     mean_l5 = float(series_l5.mean())
 
-    projected_mean = (1 - weight_recent) * mean_all + weight_recent * mean_l10
+    base_projected = (1 - weight_recent) * mean_all + weight_recent * mean_l10
+    projected_mean = base_projected * context_multiplier
 
     prob_over_norm = float(1 - norm.cdf(line, loc=projected_mean, scale=effective_std))
     threshold_int = int(np.floor(line))
@@ -1072,6 +1373,7 @@ def calculate_prop_probabilities(
     fair_odds_under = round(1 / prob_under, 2) if prob_under > 0.01 else 99.0
 
     return {
+        "base_mean": round(base_projected, 2),
         "projected_mean": round(projected_mean, 2),
         "mean_all": round(mean_all, 2),
         "mean_l10": round(mean_l10, 2),
@@ -1095,6 +1397,7 @@ def run_monte_carlo_minutes_sim(
     projected_minutes: float,
     weight_recent: float = 0.40,
     n_sims: int = 10000,
+    rate_multiplier: float = 1.0,
 ) -> dict:
     """
     Proyección en dos etapas (Minutos Esperados x Producción por Minuto)
@@ -1109,7 +1412,7 @@ def run_monte_carlo_minutes_sim(
 
     rate_mean_all = float(rates_all.mean())
     rate_mean_l10 = float(rates_l10.mean())
-    proj_rate = (1 - weight_recent) * rate_mean_all + weight_recent * rate_mean_l10
+    proj_rate = ((1 - weight_recent) * rate_mean_all + weight_recent * rate_mean_l10) * rate_multiplier
     rate_std = float(rates_all.std(ddof=1)) if len(rates_all) > 1 else max(proj_rate * 0.25, 0.05)
     if pd.isna(rate_std) or rate_std <= 0:
         rate_std = max(proj_rate * 0.25, 0.05)
@@ -1147,10 +1450,14 @@ def run_monte_carlo_minutes_sim(
     }
 
 
-def generate_player_expectations(df: pd.DataFrame, weight_recent: float = 0.40) -> pd.DataFrame:
+def generate_player_expectations(
+    df: pd.DataFrame,
+    weight_recent: float = 0.40,
+    multipliers_map: dict[str, float] | None = None,
+) -> pd.DataFrame:
     """
-    Genera la tabla de proyección esperada por categoría (Puntos, Rebotes, Asistencias,
-    Triples, Combinadas y Defensa) con piso seguro (75% prob.) y techo (25% prob.).
+    Genera la tabla de proyección esperada por categoría mostrando la Proyección Base
+    y la Proyección Ajustada para el Próximo Partido con piso seguro (75%) y techo (25%).
     """
     categories = [
         ("PTS", "Puntos (PTS)"),
@@ -1177,14 +1484,17 @@ def generate_player_expectations(df: pd.DataFrame, weight_recent: float = 0.40) 
         mean_l5 = float(s_l5.mean())
         std_val = _get_effective_std(s_all, mean_all)
 
-        proj = (1 - weight_recent) * mean_all + weight_recent * mean_l10
+        base_proj = (1 - weight_recent) * mean_all + weight_recent * mean_l10
+        mult = multipliers_map.get(col, 1.0) if multipliers_map else 1.0
+        next_proj = base_proj * mult
+        adj_pct_str = f"{(mult - 1.0) * 100.0:+.1f}%"
 
         if col in DISCRETE_METRICS:
-            floor_val = float(poisson.ppf(0.25, mu=max(proj, 0.01)))
-            ceil_val = float(poisson.ppf(0.75, mu=max(proj, 0.01)))
+            floor_val = float(poisson.ppf(0.25, mu=max(next_proj, 0.01)))
+            ceil_val = float(poisson.ppf(0.75, mu=max(next_proj, 0.01)))
         else:
-            floor_val = max(0.0, float(norm.ppf(0.25, loc=proj, scale=std_val)))
-            ceil_val = max(floor_val, float(norm.ppf(0.75, loc=proj, scale=std_val)))
+            floor_val = max(0.0, float(norm.ppf(0.25, loc=next_proj, scale=std_val)))
+            ceil_val = max(floor_val, float(norm.ppf(0.75, loc=next_proj, scale=std_val)))
 
         diff_l5 = mean_l5 - mean_all
         if mean_all > 0 and (mean_l5 >= mean_all * 1.12) and diff_l5 >= 0.4:
@@ -1199,8 +1509,9 @@ def generate_player_expectations(df: pd.DataFrame, weight_recent: float = 0.40) 
                 "Categoría": label,
                 "Prom. Temp": round(mean_all, 1),
                 "Últ. 10": round(mean_l10, 1),
-                "Últ. 5": round(mean_l5, 1),
-                "Proyección Esperada": round(proj, 1),
+                "Proy. Base": round(base_proj, 1),
+                "Ajuste Contexto": adj_pct_str,
+                "Proy. Próx. Partido": round(next_proj, 1),
                 "Piso Seguro (75%)": round(floor_val, 1),
                 "Techo Probable (25%)": round(ceil_val, 1),
                 "Tendencia": trend,
@@ -1210,10 +1521,13 @@ def generate_player_expectations(df: pd.DataFrame, weight_recent: float = 0.40) 
     return pd.DataFrame(records)
 
 
-def calculate_milestones_analysis(df: pd.DataFrame, weight_recent: float = 0.40) -> pd.DataFrame:
+def calculate_milestones_analysis(
+    df: pd.DataFrame,
+    weight_recent: float = 0.40,
+    multipliers_map: dict[str, float] | None = None,
+) -> pd.DataFrame:
     """
-    Evalúa hitos y logros concretos (15+/20+/25+/30+ PTS, 6+/8+/10+ REB, 4+/6+/8+/10+ AST,
-    1+/2+/3+/4+ 3PM, Doble-Doble, Triple-Doble y combinadas).
+    Evalúa hitos y logros concretos ajustados al contexto del próximo partido.
     """
     milestone_specs = [
         ("Puntos", "10+ Puntos", "PTS", 10),
@@ -1248,7 +1562,10 @@ def calculate_milestones_analysis(df: pd.DataFrame, weight_recent: float = 0.40)
     rows = []
     for group, label, col, target in milestone_specs:
         line_equiv = target - 0.5
-        res = calculate_prop_probabilities(df, col, line_equiv, weight_recent=weight_recent)
+        mult = multipliers_map.get(col, 1.0) if multipliers_map else 1.0
+        res = calculate_prop_probabilities(
+            df, col, line_equiv, weight_recent=weight_recent, context_multiplier=mult
+        )
         prob = res["prob_over"]
 
         if prob < 4.0 and res["hit_rate_all"] == 0.0:
@@ -1276,9 +1593,13 @@ def calculate_milestones_analysis(df: pd.DataFrame, weight_recent: float = 0.40)
             }
         )
 
-    prob_10_pts = calculate_prop_probabilities(df, "PTS", 9.5, weight_recent)["prob_over"] / 100.0
-    prob_10_reb = calculate_prop_probabilities(df, "REB", 9.5, weight_recent)["prob_over"] / 100.0
-    prob_10_ast = calculate_prop_probabilities(df, "AST", 9.5, weight_recent)["prob_over"] / 100.0
+    m_pts = multipliers_map.get("PTS", 1.0) if multipliers_map else 1.0
+    m_reb = multipliers_map.get("REB", 1.0) if multipliers_map else 1.0
+    m_ast = multipliers_map.get("AST", 1.0) if multipliers_map else 1.0
+
+    prob_10_pts = calculate_prop_probabilities(df, "PTS", 9.5, weight_recent, m_pts)["prob_over"] / 100.0
+    prob_10_reb = calculate_prop_probabilities(df, "REB", 9.5, weight_recent, m_reb)["prob_over"] / 100.0
+    prob_10_ast = calculate_prop_probabilities(df, "AST", 9.5, weight_recent, m_ast)["prob_over"] / 100.0
 
     p_dd_theo = (
         prob_10_pts * prob_10_reb * (1 - prob_10_ast)
@@ -1470,7 +1791,7 @@ def append_pick_to_journal(
 # ---------------------------------------------------------
 st.title("🏀 NBA Quantitative Analytics & EV+ Command Center")
 st.caption(
-    "Radar PRA por fecha • Parte Médico y Uso On/Off • Contexto Vegas & Fatiga B2B • "
+    "Proyección Automática Próximo Partido • Radar PRA por fecha • Parte Médico y Uso On/Off • "
     "Monte Carlo 10K • Correlaciones SGP • Escáner EV+ No-Vig"
 )
 
@@ -1508,8 +1829,9 @@ with st.sidebar:
             selected_context_date = sidebar_date
         with col_d2:
             st.write("")
-            if st.button("🔄", key="refresh_sb_games", help="Actualizar partidos y lesiones desde ESPN"):
+            if st.button("🔄", key="refresh_sb_games", help="Actualizar partidos, calendario y lesiones desde ESPN"):
                 fetch_scoreboard_by_date.clear()
+                fetch_team_next_game.clear()
                 fetch_nba_injuries.clear()
 
         target_yyyymmdd = sidebar_date.strftime("%Y%m%d")
@@ -1555,11 +1877,14 @@ with st.sidebar:
         selected_team_obj = next(t for t in teams_list if t["name"] == chosen_team_name)
         selected_team_id = selected_team_obj["id"]
 
-        today_games_auto = fetch_scoreboard_by_date(today_nba_date.strftime("%Y%m%d"))
-        for g in today_games_auto:
-            if selected_team_id in {g["home_id"], g["away_id"]}:
-                active_game_context = g
-                break
+        # Localizar automáticamente el próximo partido real en el calendario del equipo
+        auto_next = fetch_team_next_game(selected_team_id, selected_season)
+        if auto_next:
+            active_game_context = auto_next
+            try:
+                selected_context_date = datetime.strptime(auto_next["date_str"], "%Y-%m-%d").date()
+            except ValueError:
+                selected_context_date = today_nba_date
 
     roster = fetch_team_roster(selected_team_id)
     if not roster:
@@ -1588,7 +1913,7 @@ with st.sidebar:
         )
         / 100.0
     )
-    location_filter = st.selectbox("Filtro de Localía", ["Todos", "Local", "Visitante"])
+    location_filter = st.selectbox("Filtro de Localía (Muestra Histórica)", ["Todos", "Local", "Visitante"])
 
     st.divider()
     st.subheader("🔑 API de Cuotas (The Odds API)")
@@ -1603,11 +1928,11 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------
-# CARGA DE DATOS DEL JUGADOR SELECCIONADO
+# CARGA DE DATOS DEL JUGADOR Y PROYECCIÓN AUTOMÁTICA PRÓXIMO PARTIDO
 # ---------------------------------------------------------
-with st.spinner(f"Cargando perfil cuantitativo de {player_obj['name']}..."):
+with st.spinner(f"Cargando perfil cuantitativo y contexto del próximo partido de {player_obj['name']}..."):
     df_games = ensure_derived_gamelog_columns(
-        fetch_player_gamelog(player_obj["id"], selected_season, _schema_v=2)
+        fetch_player_gamelog(player_obj["id"], selected_season, _schema_v=3)
     )
 
 if df_games.empty:
@@ -1629,6 +1954,19 @@ if df_filtered.empty:
 df_filtered = ensure_derived_gamelog_columns(df_filtered)
 player_injury = lookup_player_injury(injuries_global, player_obj["id"], player_obj["name"])
 
+# Ejecutar ajuste automático contextual para el próximo partido real
+next_game_proj_ctx = compute_next_game_contextual_projection(
+    df_full=df_games,
+    player_id=player_obj["id"],
+    team_id=selected_team_id,
+    roster=roster,
+    injuries_global=injuries_global,
+    def_profiles_global=def_profiles_global,
+    next_game_ctx=active_game_context,
+    weight_recent=recent_weight,
+    season=selected_season,
+)
+
 opponent_abbr = None
 opponent_id = None
 opponent_name = None
@@ -1647,10 +1985,10 @@ if active_game_context and selected_team_id:
         is_next_home = False
 
 # ---------------------------------------------------------
-# CABECERA EJECUTIVA DEL PERFIL DEL JUGADOR
+# CABECERA EJECUTIVA DEL PERFIL DEL JUGADOR Y PRÓXIMO PARTIDO
 # ---------------------------------------------------------
 with st.container():
-    col_img, col_bio, col_ctx, col_team = st.columns([1.1, 4.2, 2.5, 1.2])
+    col_img, col_bio, col_ctx, col_team = st.columns([1.1, 4.0, 2.7, 1.2])
 
     with col_img:
         if player_obj["headshot"]:
@@ -1678,21 +2016,29 @@ with st.container():
         )
         uso_avg_val = float(df_filtered["Uso_36m"].mean()) if "Uso_36m" in df_filtered.columns else 0.0
         st.caption(
-            f"Muestra activa ({location_filter}): {len(df_filtered)} partidos en {season_label}  •  "
+            f"Muestra histórica ({location_filter}): {len(df_filtered)} PJ en {season_label}  •  "
             f"Índice Uso (36m): {uso_avg_val:.1f}"
         )
 
     with col_ctx:
         if active_game_context:
             loc_str = "Local (vs)" if is_next_home else "Visitante (@)"
-            st.markdown(f"**Próximo / Partido Activo:**\n`{active_game_context['matchup']}` ({loc_str})")
+            g_date_lbl = active_game_context.get("date_str", "")
+            st.markdown(
+                f"**Próximo Partido ({g_date_lbl}):**\n`{active_game_context['matchup']}` ({loc_str}) • `{next_game_proj_ctx['rest_tag']}`"
+            )
             ou_txt = f"{active_game_context['over_under']}" if active_game_context.get("over_under") else "N/D"
             sp_txt = active_game_context.get("odds_details") or (
                 f"{active_game_context['spread']}" if active_game_context.get("spread") is not None else "N/D"
             )
-            st.markdown(f"**Total Vegas:** `{ou_txt}`  •  **Línea:** `{sp_txt}`")
+            adj_m = next_game_proj_ctx["adj_means"]
+            st.markdown(
+                f"**Vegas:** Total `{ou_txt}` | Línea `{sp_txt}`\n\n"
+                f"**Proy. Próx. Juego:** **{adj_m['PTS']} PTS** • **{adj_m['REB']} REB** • "
+                f"**{adj_m['AST']} AST** • **{adj_m['PRA']} PRA**"
+            )
         else:
-            st.markdown("**Contexto de Cartelera:**\nSin partido programado en la fecha seleccionada.")
+            st.markdown("**Contexto de Cartelera:**\nSin próximo partido programado en el calendario.")
 
     with col_team:
         if selected_team_obj and selected_team_obj.get("logo"):
@@ -1728,7 +2074,7 @@ with tab_daily_pra:
     st.markdown("### 🗓️ Radar PRA de la Jornada: Jugadores y Partidos por Fecha")
     st.caption(
         "Consulta los partidos de cualquier fecha y el rendimiento **PRA (Puntos + Rebotes + Asistencias)** "
-        "en vivo, finalizado y proyectado junto con el parte médico oficial."
+        "en vivo, finalizado y proyectado para ese partido (ajustado por rival, fatiga B2B y parte médico)."
     )
 
     pra_ctrl1, pra_ctrl2, pra_ctrl3, pra_ctrl4, pra_ctrl5 = st.columns([1.2, 2.0, 1.3, 1.3, 0.8])
@@ -1818,10 +2164,10 @@ with tab_daily_pra:
             m_col2.metric("Jugadores Listados", f"{len(df_pra_view)}")
 
             if not df_pra_view.empty:
-                top_proj_row = df_pra_view.sort_values("PRA Proyectado", ascending=False).iloc[0]
+                top_proj_row = df_pra_view.sort_values("PRA Próx. Partido", ascending=False).iloc[0]
                 m_col3.metric(
-                    "Mayor PRA Proyectado",
-                    f"{top_proj_row['PRA Proyectado']} PRA",
+                    "Mayor PRA Próx. Partido",
+                    f"{top_proj_row['PRA Próx. Partido']} PRA",
                     f"{top_proj_row['Jugador']} ({top_proj_row['Equipo']})",
                 )
 
@@ -1845,7 +2191,7 @@ with tab_daily_pra:
                         "PRA Partido (Vivo/Final)",
                         format="%.1f",
                     ),
-                    "PRA Proyectado": st.column_config.NumberColumn("PRA Proyectado", format="%.1f"),
+                    "PRA Próx. Partido": st.column_config.NumberColumn("PRA Próx. Partido", format="%.1f"),
                     "PRA Temp.": st.column_config.NumberColumn("PRA Temp.", format="%.1f"),
                     "PRA L10": st.column_config.NumberColumn("PRA L10", format="%.1f"),
                     "PRA L5": st.column_config.NumberColumn("PRA L5", format="%.1f"),
@@ -1899,20 +2245,31 @@ with tab_profile_proj:
     eff_cols[5].metric("Triple-Doble %", f"{df_filtered['TD'].mean() * 100:.1f}%")
 
     st.divider()
-    st.markdown("### 🔮 Análisis Predictivo: ¿Qué se espera del jugador?")
+    st.markdown("### 🔮 Proyección Automática del Próximo Partido")
 
-    df_expectations = generate_player_expectations(df_filtered, weight_recent=recent_weight)
-    df_milestones = calculate_milestones_analysis(df_filtered, weight_recent=recent_weight)
+    active_mults = next_game_proj_ctx["multipliers"] if next_game_proj_ctx["has_context"] else None
+    df_expectations = generate_player_expectations(
+        df_filtered, weight_recent=recent_weight, multipliers_map=active_mults
+    )
+    df_milestones = calculate_milestones_analysis(
+        df_filtered, weight_recent=recent_weight, multipliers_map=active_mults
+    )
 
-    exp_map = dict(zip(df_expectations["Categoría"], df_expectations["Proyección Esperada"]))
+    exp_map = dict(zip(df_expectations["Categoría"], df_expectations["Proy. Próx. Partido"]))
     floor_map = dict(zip(df_expectations["Categoría"], df_expectations["Piso Seguro (75%)"]))
 
     top_picks = df_milestones[
         (df_milestones["Probabilidad (%)"] >= 65.0) & (df_milestones["Hit Rate L10 (%)"] >= 60.0)
     ].head(4)
 
+    match_header = (
+        f"({active_game_context['matchup']} — {active_game_context.get('date_str', '')})"
+        if active_game_context
+        else "(Sin partido próximo programado)"
+    )
+
     summary_lines = [
-        f"**Línea Estadística Esperada para {player_obj['name']}:** "
+        f"**Proyección Ajustada Próximo Partido {match_header} para {player_obj['name']}:** "
         f"**{exp_map['Puntos (PTS)']} PTS** (piso {floor_map['Puntos (PTS)']})  |  "
         f"**{exp_map['Rebotes (REB)']} REB** (piso {floor_map['Rebotes (REB)']})  |  "
         f"**{exp_map['Asistencias (AST)']} AST** (piso {floor_map['Asistencias (AST)']})  |  "
@@ -1931,14 +2288,19 @@ with tab_profile_proj:
 
     st.success("\n\n".join(summary_lines))
 
+    if next_game_proj_ctx.get("factor_notes"):
+        with st.expander("🔍 Ver desglose de factores aplicados al próximo partido", expanded=True):
+            for note in next_game_proj_ctx["factor_notes"]:
+                st.markdown(f"- {note}")
+
     sub_t1, sub_t2 = st.tabs(
         ["📈 Proyecciones por Estadística (PTS, REB, AST, 3PM)", "🏆 Radar de Logros e Hitos (Dobles-Dobles y Escalones)"]
     )
 
     with sub_t1:
         st.caption(
-            "El **Piso Seguro (75%)** indica el valor mínimo que el jugador supera en aproximadamente 3 de cada 4 partidos "
-            "según su distribución estadística y forma reciente."
+            "Compara la **Proy. Base** (temporada + últimos 10) frente a la **Proy. Próx. Partido** "
+            "(tras aplicar localía, defensa/ritmo del rival, descanso B2B, bajas OUT y líneas Vegas)."
         )
         st.dataframe(df_expectations, use_container_width=True, hide_index=True)
 
@@ -2025,8 +2387,8 @@ with tab_context_mc:
             ppg_allowed = opp_profile.get("ppg_against", 114.0)
             adj_factor = opp_profile.get("adj_factor", 1.0)
 
-            base_pts_proj = float(df_expectations.loc[df_expectations["Categoría"] == "Puntos (PTS)", "Proyección Esperada"].iloc[0])
-            base_pra_proj = float(df_expectations.loc[df_expectations["Categoría"] == "Puntos + Rebotes + Asist. (PRA)", "Proyección Esperada"].iloc[0])
+            base_pts_proj = float(df_expectations.loc[df_expectations["Categoría"] == "Puntos (PTS)", "Proy. Base"].iloc[0])
+            base_pra_proj = float(df_expectations.loc[df_expectations["Categoría"] == "Puntos + Rebotes + Asist. (PRA)", "Proy. Base"].iloc[0])
 
             adj_pts = round(base_pts_proj * adj_factor, 1)
             adj_pra = round(base_pra_proj * adj_factor, 1)
@@ -2113,7 +2475,7 @@ with tab_context_mc:
     with inj_col2:
         if chosen_tm:
             df_tm_games = ensure_derived_gamelog_columns(
-                fetch_player_gamelog(chosen_tm["id"], selected_season, _schema_v=2)
+                fetch_player_gamelog(chosen_tm["id"], selected_season, _schema_v=3)
             )
             tm_played_dates = set(df_tm_games["Fecha"].tolist()) if not df_tm_games.empty else set()
 
@@ -2158,8 +2520,8 @@ with tab_context_mc:
 
     st.markdown("### 🎲 Simulador de Minutos (*What-If*) y Motor Monte Carlo (10,000 Escenarios)")
     st.caption(
-        "Ajusta los minutos esperados del jugador (por rotación, lesión de un titular o riesgo de paliza) "
-        "para simular 10,000 partidos estocásticos."
+        "El deslizador inicia con los **minutos proyectados para el próximo partido** (ajustados por bajas OUT y contexto). "
+        "Puedes moverlo manualmente para simular escenarios extremos."
     )
 
     mc_c1, mc_c2 = st.columns([1.25, 2.25])
@@ -2171,11 +2533,10 @@ with tab_context_mc:
             index=3,
             key="mc_metric_sel",
         )
-        avg_min_l10 = float(df_filtered["MIN"].head(10).mean())
-        default_mins = float(np.clip(round(avg_min_l10, 1), 10.0, 44.0))
+        default_mins = next_game_proj_ctx["recommended_minutes"]
 
         proj_minutes = st.slider(
-            "Minutos esperados para el partido",
+            "Minutos esperados para el próximo partido",
             min_value=8.0,
             max_value=44.0,
             value=default_mins,
@@ -2193,6 +2554,11 @@ with tab_context_mc:
             key="mc_line_input",
         )
 
+        # Ajustar tasa por minuto según rival/ritmo/descanso
+        base_min_mult = next_game_proj_ctx["multipliers"].get("MIN", 1.0)
+        metric_mult = next_game_proj_ctx["multipliers"].get(mc_metric, 1.0)
+        rate_ctx_mult = metric_mult / base_min_mult if base_min_mult > 0 else 1.0
+
         mc_res = run_monte_carlo_minutes_sim(
             df_filtered,
             mc_metric,
@@ -2200,10 +2566,11 @@ with tab_context_mc:
             projected_minutes=proj_minutes,
             weight_recent=recent_weight,
             n_sims=10000,
+            rate_multiplier=rate_ctx_mult,
         )
 
         st.markdown(
-            f"**Tasa por minuto:** `{mc_res['rate_per_min']} {mc_metric}/min`  •  "
+            f"**Tasa ajustada:** `{mc_res['rate_per_min']} {mc_metric}/min`  •  "
             f"**Media 2 Etapas:** `{mc_res['two_stage_mean']}`"
         )
         m_p1, m_p2 = st.columns(2)
@@ -2311,8 +2678,19 @@ with tab_sgp_corr:
 with tab_odds_ev:
     st.markdown("### 💰 Escáner de Cuotas y Detección de Errores (Value Bets / EV+ & No-Vig)")
     st.caption(
-        "Compara las cuotas de las casas de apuestas contra la probabilidad estadística del modelo y la probabilidad "
-        "real **No-Vig** (sin comisión de la casa)."
+        "Compara las cuotas de las casas de apuestas contra la probabilidad del modelo ajustado al próximo partido "
+        "y la probabilidad real **No-Vig** (sin comisión de la casa)."
+    )
+
+    use_next_game_adj_odds = st.checkbox(
+        "Aplicar ajuste automático del próximo partido (Rival, Localía, B2B, Bajas OUT y Vegas)",
+        value=True,
+        key="toggle_next_game_adj_odds",
+    )
+    odds_mult_map = (
+        next_game_proj_ctx["multipliers"]
+        if (use_next_game_adj_odds and next_game_proj_ctx["has_context"])
+        else None
     )
 
     if not active_odds_key:
@@ -2365,7 +2743,11 @@ with tab_odds_ev:
                         )
 
                         df_odds_scan = parse_and_scan_player_odds(
-                            event_data, player_obj["name"], df_filtered, weight_recent=recent_weight
+                            event_data,
+                            player_obj["name"],
+                            df_filtered,
+                            weight_recent=recent_weight,
+                            multipliers_map=odds_mult_map,
                         )
 
                         if df_odds_scan.empty:
@@ -2414,7 +2796,8 @@ with tab_odds_ev:
 
     with sim_col1:
         selected_metric = st.selectbox("Estadística a evaluar", available_metrics, index=0)
-        default_line = round(float(df_filtered[selected_metric].mean()) * 2) / 2
+        selected_mult = odds_mult_map.get(selected_metric, 1.0) if odds_mult_map else 1.0
+        default_line = round(float(df_filtered[selected_metric].mean()) * selected_mult * 2) / 2
         target_line = st.number_input(
             f"Línea objetivo ({selected_metric})",
             min_value=0.0,
@@ -2424,11 +2807,16 @@ with tab_odds_ev:
         )
 
         sim_results = calculate_prop_probabilities(
-            df_filtered, selected_metric, target_line, weight_recent=recent_weight
+            df_filtered,
+            selected_metric,
+            target_line,
+            weight_recent=recent_weight,
+            context_multiplier=selected_mult,
         )
 
         st.markdown(
-            f"**Modelo aplicado:** `{sim_results['model_used']}`  •  **Proyección:** `{sim_results['projected_mean']}`"
+            f"**Modelo:** `{sim_results['model_used']}`  •  "
+            f"**Proy. Base:** `{sim_results['base_mean']}` → **Proy. Próx. Partido:** `{sim_results['projected_mean']}`"
         )
 
         p_col1, p_col2 = st.columns(2)
@@ -2542,11 +2930,11 @@ with tab_odds_ev:
         )
 
         fig.add_hline(
-            y=sim_results["mean_all"],
+            y=sim_results["projected_mean"],
             line_dash="dot",
             line_color="#40C4FF",
             line_width=2,
-            annotation_text=f"Prom. Temp: {sim_results['mean_all']}",
+            annotation_text=f"Proy. Próx. Partido: {sim_results['projected_mean']}",
             annotation_position="bottom right",
         )
 
