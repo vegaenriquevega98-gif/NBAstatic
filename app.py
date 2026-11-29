@@ -32,13 +32,6 @@ st.markdown(
         border-radius: 10px;
         padding: 10px 14px;
     }
-    .nba-hero-card {
-        background: linear-gradient(135deg, rgba(22, 28, 45, 0.95) 0%, rgba(15, 20, 32, 0.95) 100%);
-        border: 1px solid rgba(64, 196, 255, 0.25);
-        border-radius: 12px;
-        padding: 14px 18px;
-        margin-bottom: 0.75rem;
-    }
     .badge-healthy {
         background-color: rgba(0, 200, 83, 0.16);
         color: #00E676;
@@ -190,6 +183,87 @@ def _safe_float(val) -> float:
         return 0.0
 
 
+def ensure_derived_gamelog_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Garantiza que todas las columnas derivadas (Uso_36m, Oponente, Descanso,
+    PRA, PR, PA, RA, STOCKS, DD, TD) existan en el DataFrame del Game Log,
+    incluso si proviene de una caché previa.
+    """
+    if df is None or df.empty:
+        return pd.DataFrame() if df is None else df
+
+    out = df.copy()
+
+    for base_col in ["MIN", "PTS", "REB", "AST", "3PM", "FGA", "FTA", "STL", "BLK", "TOV"]:
+        if base_col not in out.columns:
+            out[base_col] = 0.0
+        else:
+            out[base_col] = pd.to_numeric(out[base_col], errors="coerce").fillna(0.0)
+
+    if "Oponente" not in out.columns:
+        if "Rival" in out.columns:
+            out["Oponente"] = (
+                out["Rival"]
+                .astype(str)
+                .str.replace(r"^(vs|@)\s*", "", regex=True)
+                .str.strip()
+            )
+        else:
+            out["Oponente"] = "N/A"
+
+    if "PRA" not in out.columns:
+        out["PRA"] = out["PTS"] + out["REB"] + out["AST"]
+    if "PR" not in out.columns:
+        out["PR"] = out["PTS"] + out["REB"]
+    if "PA" not in out.columns:
+        out["PA"] = out["PTS"] + out["AST"]
+    if "RA" not in out.columns:
+        out["RA"] = out["REB"] + out["AST"]
+    if "STOCKS" not in out.columns:
+        out["STOCKS"] = out["STL"] + out["BLK"]
+
+    if "DD" not in out.columns or "TD" not in out.columns:
+        dd_counts = (
+            (out["PTS"] >= 10).astype(int)
+            + (out["REB"] >= 10).astype(int)
+            + (out["AST"] >= 10).astype(int)
+            + (out["STL"] >= 10).astype(int)
+            + (out["BLK"] >= 10).astype(int)
+        )
+        out["DD"] = (dd_counts >= 2).astype(int)
+        out["TD"] = (dd_counts >= 3).astype(int)
+
+    if "Uso_36m" not in out.columns:
+        poss_used = out["FGA"] + 0.44 * out["FTA"] + out["TOV"]
+        out["Uso_36m"] = np.where(
+            out["MIN"] > 0,
+            np.round((poss_used / out["MIN"].replace(0, np.nan)) * 36.0, 1),
+            0.0,
+        )
+        out["Uso_36m"] = pd.Series(out["Uso_36m"]).fillna(0.0).values
+
+    if "Descanso" not in out.columns:
+        if "Fecha" in out.columns:
+            dates_dt = pd.to_datetime(out["Fecha"], errors="coerce")
+            rest_labels = []
+            for i in range(len(out)):
+                if i + 1 < len(out) and pd.notna(dates_dt.iloc[i]) and pd.notna(dates_dt.iloc[i + 1]):
+                    days_diff = int((dates_dt.iloc[i] - dates_dt.iloc[i + 1]).days) - 1
+                    if days_diff <= 0:
+                        rest_labels.append("0d (Back-to-Back)")
+                    elif days_diff == 1:
+                        rest_labels.append("1d (Normal)")
+                    else:
+                        rest_labels.append("2+d (Descansado)")
+                else:
+                    rest_labels.append("2+d (Descansado)")
+            out["Descanso"] = rest_labels
+        else:
+            out["Descanso"] = "1d (Normal)"
+
+    return out
+
+
 # ---------------------------------------------------------
 # EXTRACCIÓN DE DATOS ESPN (EQUIPOS, LESIONES, DEFENSA/PACE, PARTIDOS)
 # ---------------------------------------------------------
@@ -337,12 +411,10 @@ def fetch_team_defensive_profiles() -> dict[str, dict]:
     if not raw_teams:
         return {}
 
-    # Ranking Defensivo: 1° = menos puntos permitidos; 30° = más puntos permitidos
     sorted_def = sorted(raw_teams, key=lambda x: x["ppg_against"])
     for idx, t in enumerate(sorted_def, start=1):
         t["def_rank"] = idx
 
-    # Ranking de Ritmo (Pace): 1° = partidos con mayor volumen de puntos
     sorted_pace = sorted(raw_teams, key=lambda x: x["pace_index"], reverse=True)
     for idx, t in enumerate(sorted_pace, start=1):
         t["pace_rank"] = idx
@@ -350,7 +422,6 @@ def fetch_team_defensive_profiles() -> dict[str, dict]:
     league_avg_allowed = float(np.mean([t["ppg_against"] for t in raw_teams]))
     profiles: dict[str, dict] = {}
     for t in raw_teams:
-        # Factor multiplicador relativo a la media de la liga (ej. 1.04 si permite +4% puntos)
         adj_factor = float(np.clip(t["ppg_against"] / max(league_avg_allowed, 90.0), 0.90, 1.12))
         t["adj_factor"] = round(adj_factor, 4)
         profiles[t["id"]] = t
@@ -410,7 +481,6 @@ def fetch_scoreboard_by_date(date_yyyymmdd: str) -> list[dict]:
         else:
             score_tag = f"{away_abbr} @ {home_abbr}"
 
-        # Extracción de cuotas Vegas del partido (Total O/U y Spread)
         odds_list = comp.get("odds", [])
         over_under = None
         spread_val = None
@@ -545,7 +615,6 @@ def _fetch_gamelog_raw(athlete_id: str, season: int) -> pd.DataFrame:
                 mins = _safe_float(stat_map.get("MIN", 0))
 
                 double_digit_cats = sum(1 for v in (pts, reb, ast, stl, blk) if v >= 10)
-                # Índice de Uso ofensivo por 36 minutos (posesiones finalizadas por el jugador)
                 poss_used = fga + 0.44 * fta + tov
                 usage_idx = round((poss_used / mins) * 36.0, 1) if mins > 0 else 0.0
 
@@ -589,29 +658,13 @@ def _fetch_gamelog_raw(athlete_id: str, season: int) -> pd.DataFrame:
 
     df = pd.DataFrame(rows)
     df = df.drop_duplicates(subset=["Fecha", "Rival"]).sort_values("Fecha", ascending=False).reset_index(drop=True)
-
-    # Calcular días de descanso entre partidos
-    dates_dt = pd.to_datetime(df["Fecha"], errors="coerce")
-    rest_labels = []
-    for i in range(len(df)):
-        if i + 1 < len(df) and pd.notna(dates_dt.iloc[i]) and pd.notna(dates_dt.iloc[i + 1]):
-            days_diff = int((dates_dt.iloc[i] - dates_dt.iloc[i + 1]).days) - 1
-            if days_diff <= 0:
-                rest_labels.append("0d (Back-to-Back)")
-            elif days_diff == 1:
-                rest_labels.append("1d (Normal)")
-            else:
-                rest_labels.append("2+d (Descansado)")
-        else:
-            rest_labels.append("2+d (Descansado)")
-    df["Descanso"] = rest_labels
-    return df
+    return ensure_derived_gamelog_columns(df)
 
 
 @st.cache_data(ttl=900)
-def fetch_player_gamelog(athlete_id: str, season: int) -> pd.DataFrame:
+def fetch_player_gamelog(athlete_id: str, season: int, _schema_v: int = 2) -> pd.DataFrame:
     """Descarga y normaliza el registro juego por juego (Game Log) del jugador."""
-    return _fetch_gamelog_raw(athlete_id, season)
+    return ensure_derived_gamelog_columns(_fetch_gamelog_raw(athlete_id, season))
 
 
 def _fetch_live_boxscore_raw(event_id: str) -> dict[str, dict]:
@@ -901,7 +954,6 @@ def parse_and_scan_player_odds(
             if metric_col not in df_player.columns:
                 continue
 
-            # Agrupar Over/Under por línea para calcular Vig y probabilidad No-Vig real
             paired_lines: dict[float, dict[str, float]] = {}
             for outcome in mkt.get("outcomes", []):
                 desc_norm = _normalize_text(outcome.get("description", ""))
@@ -1300,7 +1352,6 @@ def build_team_correlation_matrix(
     if len(gamelogs) < 2:
         return pd.DataFrame(), pd.DataFrame()
 
-    # Seleccionar los 6 jugadores con mayor promedio de minutos
     ranked_pids = sorted(
         gamelogs.keys(),
         key=lambda pid: float(gamelogs[pid]["MIN"].mean()),
@@ -1504,7 +1555,6 @@ with st.sidebar:
         selected_team_obj = next(t for t in teams_list if t["name"] == chosen_team_name)
         selected_team_id = selected_team_obj["id"]
 
-        # Intentar localizar si el equipo juega hoy para mantener contexto automático
         today_games_auto = fetch_scoreboard_by_date(today_nba_date.strftime("%Y%m%d"))
         for g in today_games_auto:
             if selected_team_id in {g["home_id"], g["away_id"]}:
@@ -1516,7 +1566,6 @@ with st.sidebar:
         st.warning("No se encontró plantilla activa para este equipo.")
         st.stop()
 
-    # Etiquetar estado físico directamente en el selector de jugadores
     player_labels = []
     for p in roster:
         inj = lookup_player_injury(injuries_global, p["id"], p["name"])
@@ -1557,7 +1606,9 @@ with st.sidebar:
 # CARGA DE DATOS DEL JUGADOR SELECCIONADO
 # ---------------------------------------------------------
 with st.spinner(f"Cargando perfil cuantitativo de {player_obj['name']}..."):
-    df_games = fetch_player_gamelog(player_obj["id"], selected_season)
+    df_games = ensure_derived_gamelog_columns(
+        fetch_player_gamelog(player_obj["id"], selected_season, _schema_v=2)
+    )
 
 if df_games.empty:
     st.warning(
@@ -1575,9 +1626,9 @@ if df_filtered.empty:
     st.warning(f"No hay partidos registrados bajo el filtro '{location_filter}'.")
     st.stop()
 
+df_filtered = ensure_derived_gamelog_columns(df_filtered)
 player_injury = lookup_player_injury(injuries_global, player_obj["id"], player_obj["name"])
 
-# Determinar oponente y contexto del partido actual/próximo
 opponent_abbr = None
 opponent_id = None
 opponent_name = None
@@ -1625,9 +1676,10 @@ with st.container():
             f"**Pos:** {player_obj['position']}  •  **Edad:** {player_obj['age']}  •  "
             f"**Físico:** {player_obj['height']} / {player_obj['weight']}"
         )
+        uso_avg_val = float(df_filtered["Uso_36m"].mean()) if "Uso_36m" in df_filtered.columns else 0.0
         st.caption(
             f"Muestra activa ({location_filter}): {len(df_filtered)} partidos en {season_label}  •  "
-            f"Índice Uso (36m): {df_filtered['Uso_36m'].mean():.1f}"
+            f"Índice Uso (36m): {uso_avg_val:.1f}"
         )
 
     with col_ctx:
@@ -1919,13 +1971,11 @@ with tab_profile_proj:
 # PESTAÑA 3: CONTEXTO DEL PARTIDO, LESIONES ON/OFF Y MONTE CARLO
 # =========================================================
 with tab_context_mc:
-    # 3A. CONTEXTO DEL PARTIDO, RIVAL Y FATIGA B2B
     st.markdown("### 🏟️ Contexto del Partido: Líneas Vegas, Ajuste por Rival y Fatiga (B2B)")
 
     ctx_c1, ctx_c2 = st.columns([1.4, 2.1])
 
     with ctx_c1:
-        # Selector de rival (preselecciona el rival de la cartelera si existe)
         opp_options = [f"{t['abbr']} - {t['name']}" for t in teams_list if t["id"] != selected_team_id]
         default_opp_idx = 0
         if opponent_abbr:
@@ -1938,7 +1988,6 @@ with tab_context_mc:
         chosen_opp_abbr = chosen_opp_label.split(" - ")[0].strip()
         opp_profile = def_profiles_global.get(chosen_opp_abbr, {})
 
-        # Cálculo de descanso para la fecha seleccionada
         last_game_dt = pd.to_datetime(df_games.iloc[0]["Fecha"], errors="coerce")
         target_dt = pd.to_datetime(selected_context_date)
         if pd.notna(last_game_dt):
@@ -1955,7 +2004,6 @@ with tab_context_mc:
 
         st.markdown(f"**Condición de descanso estimada:** `{upcoming_rest_tag}`")
 
-        # Alertas Vegas (Blowout / Ritmo Alto)
         if active_game_context and opponent_abbr == chosen_opp_abbr:
             ou_val = active_game_context.get("over_under")
             sp_val = active_game_context.get("spread")
@@ -1989,7 +2037,6 @@ with tab_context_mc:
             rc3.metric("PTS Ajustado Rival", f"{adj_pts}", f"{adj_pts - base_pts_proj:+.1f} vs base")
             rc4.metric("PRA Ajustado Rival", f"{adj_pra}", f"{adj_pra - base_pra_proj:+.1f} vs base")
 
-        # Splits históricos por días de descanso y Head-to-Head vs Rival
         st.markdown("**Rendimiento Histórico según Días de Descanso (Fatiga B2B):**")
         rest_summary = (
             df_games.groupby("Descanso", as_index=False)
@@ -2015,7 +2062,6 @@ with tab_context_mc:
 
     st.divider()
 
-    # 3B. MONITOR DE LESIONES DEL EQUIPO Y SIMULADOR WITHOUT PLAYER X (ON/OFF SPLITS)
     st.markdown("### 🚑 Parte Médico del Equipo y Simulador *Without Player X* (Usage Bump)")
     st.caption(
         "Selecciona un compañero de equipo para medir cómo cambian las estadísticas y la tasa de uso "
@@ -2025,7 +2071,6 @@ with tab_context_mc:
     inj_col1, inj_col2 = st.columns([1.3, 2.2])
 
     with inj_col1:
-        # Listar lesionados actuales del equipo
         team_injuries = []
         for mate in roster:
             minj = lookup_player_injury(injuries_global, mate["id"], mate["name"])
@@ -2047,7 +2092,6 @@ with tab_context_mc:
 
         teammates_list = [m for m in roster if m["id"] != player_obj["id"]]
         if teammates_list:
-            # Priorizar en el selector a compañeros lesionados si existen
             teammates_sorted = sorted(
                 teammates_list,
                 key=lambda m: (0 if lookup_player_injury(injuries_global, m["id"], m["name"]) else 1, m["name"]),
@@ -2068,7 +2112,9 @@ with tab_context_mc:
 
     with inj_col2:
         if chosen_tm:
-            df_tm_games = fetch_player_gamelog(chosen_tm["id"], selected_season)
+            df_tm_games = ensure_derived_gamelog_columns(
+                fetch_player_gamelog(chosen_tm["id"], selected_season, _schema_v=2)
+            )
             tm_played_dates = set(df_tm_games["Fecha"].tolist()) if not df_tm_games.empty else set()
 
             df_without = df_games[~df_games["Fecha"].isin(tm_played_dates)].copy()
@@ -2110,7 +2156,6 @@ with tab_context_mc:
 
     st.divider()
 
-    # 3C. PROYECCIÓN EN DOS ETAPAS (MINUTOS x PRODUCCIÓN/MIN) Y MONTE CARLO 10,000 ESCENARIOS
     st.markdown("### 🎲 Simulador de Minutos (*What-If*) y Motor Monte Carlo (10,000 Escenarios)")
     st.caption(
         "Ajusta los minutos esperados del jugador (por rotación, lesión de un titular o riesgo de paliza) "
@@ -2571,7 +2616,6 @@ with tab_journal:
         )
         st.session_state["bet_journal"] = edited_j.copy()
 
-        # Cálculo automático de CLV% y Beneficio Neto en unidades
         calc_df = edited_j.copy()
         calc_df["CLV (%)"] = np.where(
             calc_df["Cuota Cierre"] > 1.0,
@@ -2645,11 +2689,12 @@ with tab_journal:
 with tab_gamelog:
     st.markdown("### 📋 Registro Completo de Partidos (Game Log)")
 
-    display_cols = [
+    preferred_cols = [
         "Fecha", "Rival", "Localía", "Descanso", "Resultado", "MIN",
         "PTS", "REB", "AST", "PRA", "3PM", "3PA", "3P%",
         "FGM", "FGA", "FG%", "STL", "BLK", "TOV", "Uso_36m"
     ]
+    display_cols = [c for c in preferred_cols if c in df_filtered.columns]
 
     st.dataframe(df_filtered[display_cols], use_container_width=True, hide_index=True)
 
