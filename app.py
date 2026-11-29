@@ -10,13 +10,65 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------
-# CONFIGURACIÓN DE PÁGINA
+# CONFIGURACIÓN DE PÁGINA Y ESTILOS UI
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="NBA Player Analytics Pro",
+    page_title="NBA Quant Analytics Pro",
     page_icon="🏀",
     layout="wide",
     initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+    .block-container {
+        padding-top: 1.4rem;
+        padding-bottom: 2rem;
+    }
+    div[data-testid="stMetric"] {
+        background-color: rgba(28, 33, 48, 0.72);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 10px;
+        padding: 10px 14px;
+    }
+    .nba-hero-card {
+        background: linear-gradient(135deg, rgba(22, 28, 45, 0.95) 0%, rgba(15, 20, 32, 0.95) 100%);
+        border: 1px solid rgba(64, 196, 255, 0.25);
+        border-radius: 12px;
+        padding: 14px 18px;
+        margin-bottom: 0.75rem;
+    }
+    .badge-healthy {
+        background-color: rgba(0, 200, 83, 0.16);
+        color: #00E676;
+        border: 1px solid rgba(0, 230, 118, 0.4);
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-size: 0.80rem;
+        font-weight: 600;
+    }
+    .badge-gtd {
+        background-color: rgba(255, 193, 7, 0.16);
+        color: #FFD54F;
+        border: 1px solid rgba(255, 213, 79, 0.45);
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-size: 0.80rem;
+        font-weight: 600;
+    }
+    .badge-out {
+        background-color: rgba(255, 82, 82, 0.18);
+        color: #FF8A80;
+        border: 1px solid rgba(255, 138, 128, 0.45);
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-size: 0.80rem;
+        font-weight: 600;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 HEADERS = {
@@ -50,7 +102,7 @@ ODDS_MARKET_MAP = {
 
 
 # ---------------------------------------------------------
-# UTILIDADES DE NORMALIZACIÓN Y CÁLCULO DE VALOR (EV+)
+# UTILIDADES DE NORMALIZACIÓN Y CÁLCULO DE VALOR (EV+ / NO-VIG)
 # ---------------------------------------------------------
 def _normalize_text(text: str) -> str:
     """Elimina tildes, puntos y sufijos (Jr., III) para empatar nombres entre APIs."""
@@ -62,6 +114,31 @@ def _normalize_text(text: str) -> str:
         ascii_str = ascii_str.replace(ch, " ")
     tokens = [t for t in ascii_str.split() if t not in {"jr", "sr", "ii", "iii", "iv"}]
     return " ".join(tokens)
+
+
+def compute_no_vig_pair(odds_over: float, odds_under: float) -> dict:
+    """Elimina el margen (vig) de un mercado bilateral Over/Under."""
+    if odds_over <= 1.0 or odds_under <= 1.0:
+        return {
+            "vig_pct": 0.0,
+            "novig_prob_over": 50.0,
+            "novig_prob_under": 50.0,
+            "novig_odds_over": 2.0,
+            "novig_odds_under": 2.0,
+        }
+    imp_over = 1.0 / odds_over
+    imp_under = 1.0 / odds_under
+    total_imp = imp_over + imp_under
+    vig_pct = (total_imp - 1.0) * 100.0
+    p_over = (imp_over / total_imp) * 100.0
+    p_under = (imp_under / total_imp) * 100.0
+    return {
+        "vig_pct": round(vig_pct, 2),
+        "novig_prob_over": round(p_over, 1),
+        "novig_prob_under": round(p_under, 1),
+        "novig_odds_over": round(100.0 / p_over, 2) if p_over > 0.5 else 99.0,
+        "novig_odds_under": round(100.0 / p_under, 2) if p_under > 0.5 else 99.0,
+    }
 
 
 def evaluate_bet_value(model_prob_pct: float, decimal_odds: float) -> dict:
@@ -106,7 +183,7 @@ def _parse_made_attempted(val: str) -> tuple[float, float]:
         return 0.0, 0.0
 
 
-def _safe_float(val: str) -> float:
+def _safe_float(val) -> float:
     try:
         return float(val)
     except (ValueError, TypeError):
@@ -114,7 +191,7 @@ def _safe_float(val: str) -> float:
 
 
 # ---------------------------------------------------------
-# FUNCIONES DE EXTRACCIÓN DE DATOS (ESPN PUBLIC API)
+# EXTRACCIÓN DE DATOS ESPN (EQUIPOS, LESIONES, DEFENSA/PACE, PARTIDOS)
 # ---------------------------------------------------------
 @st.cache_data(ttl=3600)
 def fetch_nba_teams() -> list[dict]:
@@ -140,11 +217,154 @@ def fetch_nba_teams() -> list[dict]:
     return sorted(teams, key=lambda x: x["name"])
 
 
+@st.cache_data(ttl=600)
+def fetch_nba_injuries() -> dict:
+    """
+    Extrae el reporte oficial de lesiones de la NBA desde ESPN.
+    Devuelve diccionarios indexados por athlete_id y nombre normalizado.
+    """
+    url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
+    by_id: dict[str, dict] = {}
+    by_name: dict[str, dict] = {}
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException:
+        return {"by_id": by_id, "by_name": by_name}
+
+    for team_entry in data.get("injuries", []):
+        team_abbr = team_entry.get("team", {}).get("abbreviation", "")
+        for inj in team_entry.get("injuries", []):
+            ath = inj.get("athlete", {})
+            aid = str(ath.get("id", ""))
+            full_name = ath.get("fullName") or ath.get("displayName", "")
+            status = inj.get("status", "Questionable")
+            details = inj.get("details", {})
+            detail_txt = details.get("detail") or inj.get("shortComment") or inj.get("longComment", "")
+            ret_date = details.get("returnDate", "")
+
+            st_lower = str(status).lower()
+            if "out" in st_lower or "injur" in st_lower or "susp" in st_lower:
+                tag = f"🚑 {status}"
+                severity = "out"
+            else:
+                tag = f"⚠️ {status}"
+                severity = "gtd"
+
+            record = {
+                "status": status,
+                "tag": tag,
+                "severity": severity,
+                "detail": detail_txt,
+                "return_date": ret_date,
+                "team_abbr": team_abbr,
+            }
+            if aid:
+                by_id[aid] = record
+            norm_n = _normalize_text(full_name)
+            if norm_n:
+                by_name[norm_n] = record
+
+    return {"by_id": by_id, "by_name": by_name}
+
+
+def lookup_player_injury(injuries_index: dict, athlete_id: str, player_name: str) -> dict | None:
+    """Busca el estado físico de un jugador por ID o nombre normalizado."""
+    if not injuries_index:
+        return None
+    if athlete_id in injuries_index.get("by_id", {}):
+        return injuries_index["by_id"][athlete_id]
+    norm_n = _normalize_text(player_name)
+    return injuries_index.get("by_name", {}).get(norm_n)
+
+
+@st.cache_data(ttl=1800)
+def fetch_team_defensive_profiles() -> dict[str, dict]:
+    """
+    Extrae puntos anotados y permitidos por partido de los 30 equipos desde
+    ESPN Standings para calcular Ranking Defensivo (1° a 30°) y Ritmo (Pace).
+    """
+    url = "https://site.api.espn.com/apis/v2/sports/basketball/nba/standings"
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException:
+        return {}
+
+    raw_teams = []
+    for conf in data.get("children", []):
+        entries = conf.get("standings", {}).get("entries", [])
+        for entry in entries:
+            team = entry.get("team", {})
+            tid = str(team.get("id", ""))
+            abbr = team.get("abbreviation", "")
+            name = team.get("displayName", abbr)
+            stats_list = entry.get("stats", [])
+            smap = {s.get("name"): _safe_float(s.get("value", 0)) for s in stats_list}
+
+            gp = smap.get("gamesPlayed", 0.0)
+            if gp <= 0:
+                gp = smap.get("wins", 0.0) + smap.get("losses", 0.0)
+
+            ppg_for = smap.get("avgPointsFor", 0.0)
+            ppg_against = smap.get("avgPointsAgainst", 0.0)
+
+            if ppg_for <= 0 and gp > 0 and smap.get("pointsFor", 0.0) > 0:
+                ppg_for = smap["pointsFor"] / gp
+            if ppg_against <= 0 and gp > 0 and smap.get("pointsAgainst", 0.0) > 0:
+                ppg_against = smap["pointsAgainst"] / gp
+
+            if ppg_for <= 0:
+                ppg_for = 114.0
+            if ppg_against <= 0:
+                ppg_against = 114.0
+
+            raw_teams.append(
+                {
+                    "id": tid,
+                    "abbr": abbr,
+                    "name": name,
+                    "wins": int(smap.get("wins", 0)),
+                    "losses": int(smap.get("losses", 0)),
+                    "ppg_for": round(ppg_for, 1),
+                    "ppg_against": round(ppg_against, 1),
+                    "pace_index": round(ppg_for + ppg_against, 1),
+                }
+            )
+
+    if not raw_teams:
+        return {}
+
+    # Ranking Defensivo: 1° = menos puntos permitidos; 30° = más puntos permitidos
+    sorted_def = sorted(raw_teams, key=lambda x: x["ppg_against"])
+    for idx, t in enumerate(sorted_def, start=1):
+        t["def_rank"] = idx
+
+    # Ranking de Ritmo (Pace): 1° = partidos con mayor volumen de puntos
+    sorted_pace = sorted(raw_teams, key=lambda x: x["pace_index"], reverse=True)
+    for idx, t in enumerate(sorted_pace, start=1):
+        t["pace_rank"] = idx
+
+    league_avg_allowed = float(np.mean([t["ppg_against"] for t in raw_teams]))
+    profiles: dict[str, dict] = {}
+    for t in raw_teams:
+        # Factor multiplicador relativo a la media de la liga (ej. 1.04 si permite +4% puntos)
+        adj_factor = float(np.clip(t["ppg_against"] / max(league_avg_allowed, 90.0), 0.90, 1.12))
+        t["adj_factor"] = round(adj_factor, 4)
+        profiles[t["id"]] = t
+        if t["abbr"]:
+            profiles[t["abbr"]] = t
+
+    return profiles
+
+
 @st.cache_data(ttl=180)
 def fetch_scoreboard_by_date(date_yyyymmdd: str) -> list[dict]:
     """
     Obtiene los partidos programados para una fecha específica (formato YYYYMMDD)
-    en horario oficial NBA (America/New_York).
+    en horario oficial NBA (America/New_York), incluyendo líneas Vegas (O/U y Spread).
     """
     url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
     try:
@@ -165,7 +385,8 @@ def fetch_scoreboard_by_date(date_yyyymmdd: str) -> list[dict]:
         comps = event.get("competitions", [])
         if not comps:
             continue
-        competitors = comps[0].get("competitors", [])
+        comp = comps[0]
+        competitors = comp.get("competitors", [])
         if len(competitors) < 2:
             continue
 
@@ -179,7 +400,7 @@ def fetch_scoreboard_by_date(date_yyyymmdd: str) -> list[dict]:
         away_abbr = away_team.get("abbreviation") or away_team.get("shortDisplayName", "VIS")
 
         status_type = event.get("status", {}).get("type", {})
-        state = status_type.get("state", "pre")  # "pre", "in", "post"
+        state = status_type.get("state", "pre")
         short_detail = status_type.get("shortDetail", "Programado")
 
         away_score = away.get("score", "")
@@ -189,9 +410,23 @@ def fetch_scoreboard_by_date(date_yyyymmdd: str) -> list[dict]:
         else:
             score_tag = f"{away_abbr} @ {home_abbr}"
 
+        # Extracción de cuotas Vegas del partido (Total O/U y Spread)
+        odds_list = comp.get("odds", [])
+        over_under = None
+        spread_val = None
+        odds_details = ""
+        if odds_list:
+            primary_odds = odds_list[0]
+            if primary_odds.get("overUnder") is not None:
+                over_under = _safe_float(primary_odds.get("overUnder"))
+            if primary_odds.get("spread") is not None:
+                spread_val = _safe_float(primary_odds.get("spread"))
+            odds_details = primary_odds.get("details", "")
+
         games.append(
             {
                 "event_id": event_id,
+                "date_yyyymmdd": date_yyyymmdd,
                 "state": state,
                 "status_detail": short_detail,
                 "matchup": f"{away_abbr} @ {home_abbr}",
@@ -204,6 +439,9 @@ def fetch_scoreboard_by_date(date_yyyymmdd: str) -> list[dict]:
                 "away_name": away_team.get("displayName", away_abbr),
                 "away_abbr": away_abbr,
                 "away_logo": away_team.get("logo", ""),
+                "over_under": over_under,
+                "spread": spread_val,
+                "odds_details": odds_details,
             }
         )
     return games
@@ -251,7 +489,10 @@ def fetch_team_roster(team_id: str) -> list[dict]:
 
 
 def _fetch_gamelog_raw(athlete_id: str, season: int) -> pd.DataFrame:
-    """Extracción pura del Game Log de un jugador (apta para ejecución multihilo)."""
+    """
+    Extracción pura del Game Log de un jugador (apta para ejecución multihilo),
+    calculando Índice de Uso, Doble-Doble, Triple-Doble y días de descanso.
+    """
     url = f"https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{athlete_id}/gamelog"
     try:
         resp = requests.get(url, params={"season": season}, headers=HEADERS, timeout=15)
@@ -304,11 +545,15 @@ def _fetch_gamelog_raw(athlete_id: str, season: int) -> pd.DataFrame:
                 mins = _safe_float(stat_map.get("MIN", 0))
 
                 double_digit_cats = sum(1 for v in (pts, reb, ast, stl, blk) if v >= 10)
+                # Índice de Uso ofensivo por 36 minutos (posesiones finalizadas por el jugador)
+                poss_used = fga + 0.44 * fta + tov
+                usage_idx = round((poss_used / mins) * 36.0, 1) if mins > 0 else 0.0
 
                 rows.append(
                     {
                         "Fecha": date_str,
                         "Fase": phase_name,
+                        "Oponente": opp,
                         "Rival": f"{at_vs} {opp}",
                         "Localía": "Local" if at_vs == "vs" else "Visitante",
                         "Resultado": result,
@@ -333,6 +578,7 @@ def _fetch_gamelog_raw(athlete_id: str, season: int) -> pd.DataFrame:
                         "PA": pts + ast,
                         "RA": reb + ast,
                         "STOCKS": stl + blk,
+                        "Uso_36m": usage_idx,
                         "DD": 1 if double_digit_cats >= 2 else 0,
                         "TD": 1 if double_digit_cats >= 3 else 0,
                     }
@@ -343,6 +589,22 @@ def _fetch_gamelog_raw(athlete_id: str, season: int) -> pd.DataFrame:
 
     df = pd.DataFrame(rows)
     df = df.drop_duplicates(subset=["Fecha", "Rival"]).sort_values("Fecha", ascending=False).reset_index(drop=True)
+
+    # Calcular días de descanso entre partidos
+    dates_dt = pd.to_datetime(df["Fecha"], errors="coerce")
+    rest_labels = []
+    for i in range(len(df)):
+        if i + 1 < len(df) and pd.notna(dates_dt.iloc[i]) and pd.notna(dates_dt.iloc[i + 1]):
+            days_diff = int((dates_dt.iloc[i] - dates_dt.iloc[i + 1]).days) - 1
+            if days_diff <= 0:
+                rest_labels.append("0d (Back-to-Back)")
+            elif days_diff == 1:
+                rest_labels.append("1d (Normal)")
+            else:
+                rest_labels.append("2+d (Descansado)")
+        else:
+            rest_labels.append("2+d (Descansado)")
+    df["Descanso"] = rest_labels
     return df
 
 
@@ -411,7 +673,7 @@ def build_daily_pra_board(
 ) -> pd.DataFrame:
     """
     Construye el tablero consolidado de jugadores y métricas PRA para los partidos
-    de una fecha determinada, combinando datos en vivo/finales con proyecciones.
+    de una fecha determinada, incluyendo estado de lesiones y datos en vivo/finales.
     """
     all_games = fetch_scoreboard_by_date(date_yyyymmdd)
     if not all_games:
@@ -421,7 +683,8 @@ def build_daily_pra_board(
     if not target_games:
         return pd.DataFrame()
 
-    # 1. Extraer Box Scores en paralelo para partidos en curso o finalizados
+    injuries_idx = fetch_nba_injuries()
+
     active_event_ids = [g["event_id"] for g in target_games if g["state"] in {"in", "post"}]
     live_stats_by_player: dict[str, dict] = {}
     if active_event_ids:
@@ -430,7 +693,6 @@ def build_daily_pra_board(
             for res_dict in results:
                 live_stats_by_player.update(res_dict)
 
-    # 2. Mapear equipos involucrados en los partidos seleccionados
     team_tasks = []
     for g in target_games:
         state_badge = (
@@ -466,7 +728,6 @@ def build_daily_pra_board(
         for tid, plist in zip(unique_team_ids, roster_results):
             rosters_by_team[tid] = plist
 
-    # 3. Preparar lista de jugadores a evaluar
     player_entries = []
     for tinfo in team_tasks:
         for p in rosters_by_team.get(tinfo["team_id"], []):
@@ -482,12 +743,15 @@ def build_daily_pra_board(
         for pid, df_gl in zip(unique_player_ids, gl_results):
             gamelogs_by_player[pid] = df_gl
 
-    # 4. Consolidar métricas PRA por jugador
     rows = []
     for p in player_entries:
         pid = p["id"]
         df_gl = gamelogs_by_player.get(pid, pd.DataFrame())
         live_info = live_stats_by_player.get(pid)
+        inj_info = lookup_player_injury(injuries_idx, pid, p["name"])
+
+        health_label = inj_info["tag"] if inj_info else "🟢 Activo"
+        is_out = bool(inj_info and inj_info["severity"] == "out")
 
         if not df_gl.empty:
             games_played = len(df_gl)
@@ -537,6 +801,8 @@ def build_daily_pra_board(
         rows.append(
             {
                 "Jugador": p["name"],
+                "Salud": health_label,
+                "_is_out": is_out,
                 "Pos": p["position"],
                 "Equipo": p["team_abbr"],
                 "Partido": p["matchup"],
@@ -571,7 +837,7 @@ def build_daily_pra_board(
 
 
 # ---------------------------------------------------------
-# EXTRACCIÓN DE CUOTAS DE PLAYER PROPS (THE ODDS API v4)
+# EXTRACCIÓN DE CUOTAS DE PLAYER PROPS (THE ODDS API v4 + NO-VIG)
 # ---------------------------------------------------------
 @st.cache_data(ttl=1800)
 def fetch_odds_api_events(api_key: str) -> tuple[list[dict], str | None]:
@@ -619,7 +885,7 @@ def parse_and_scan_player_odds(
 ) -> pd.DataFrame:
     """
     Cruza todas las cuotas extraídas de las casas de apuestas para el jugador
-    contra las probabilidades del modelo estadístico y detecta errores (EV+).
+    contra las probabilidades del modelo estadístico y calcula probabilidades No-Vig.
     """
     target_norm = _normalize_text(player_name)
     bookmakers = event_odds_json.get("bookmakers", [])
@@ -635,66 +901,83 @@ def parse_and_scan_player_odds(
             if metric_col not in df_player.columns:
                 continue
 
+            # Agrupar Over/Under por línea para calcular Vig y probabilidad No-Vig real
+            paired_lines: dict[float, dict[str, float]] = {}
             for outcome in mkt.get("outcomes", []):
                 desc_norm = _normalize_text(outcome.get("description", ""))
                 if not desc_norm or (target_norm != desc_norm and target_norm not in desc_norm):
                     continue
-
                 side = outcome.get("name", "")
                 line = outcome.get("point")
                 price = outcome.get("price")
-
                 if line is None or price is None or side not in {"Over", "Under"}:
                     continue
+                paired_lines.setdefault(float(line), {})[side] = float(price)
 
-                line_val = float(line)
-                odds_val = float(price)
-
+            for line_val, sides_dict in paired_lines.items():
                 sim = calculate_prop_probabilities(
                     df_player, metric_col, line_val, weight_recent=weight_recent
                 )
-                model_prob = sim["prob_over"] if side == "Over" else sim["prob_under"]
-                fair_odds = sim["fair_odds_over"] if side == "Over" else sim["fair_odds_under"]
-                hr_all = sim["hit_rate_all"] if side == "Over" else round(100.0 - sim["hit_rate_all"], 1)
-                hr_l10 = sim["hit_rate_l10"] if side == "Over" else round(100.0 - sim["hit_rate_l10"], 1)
 
-                val_metrics = evaluate_bet_value(model_prob, odds_val)
-
-                if val_metrics["ev_pct"] >= 8.0 and val_metrics["edge_pct"] >= 4.0:
-                    signal = "🔥 ERROR CLARO (EV+ Alto)"
-                elif val_metrics["ev_pct"] > 0.0:
-                    signal = "✅ VALOR POSITIVO (EV+)"
+                has_both = ("Over" in sides_dict) and ("Under" in sides_dict)
+                if has_both:
+                    nv = compute_no_vig_pair(sides_dict["Over"], sides_dict["Under"])
                 else:
-                    signal = "⚪ Sin Valor (EV-)"
+                    nv = None
 
-                rows.append(
-                    {
-                        "Señal": signal,
-                        "Casa": book_title,
-                        "Mercado": metric_label,
-                        "Selección": f"{side} {line_val}",
-                        "Cuota Casa": round(odds_val, 2),
-                        "Cuota Justa": fair_odds,
-                        "Prob. Modelo (%)": model_prob,
-                        "Prob. Casa (%)": val_metrics["implied_prob"],
-                        "Edge (%)": val_metrics["edge_pct"],
-                        "EV (%)": val_metrics["ev_pct"],
-                        "Hit Rate Temp (%)": hr_all,
-                        "Hit Rate L10 (%)": hr_l10,
-                        "Stake Kelly 1/4 (%)": val_metrics["kelly_quarter_pct"],
-                    }
-                )
+                for side, odds_val in sides_dict.items():
+                    model_prob = sim["prob_over"] if side == "Over" else sim["prob_under"]
+                    fair_odds = sim["fair_odds_over"] if side == "Over" else sim["fair_odds_under"]
+                    hr_all = sim["hit_rate_all"] if side == "Over" else round(100.0 - sim["hit_rate_all"], 1)
+                    hr_l10 = sim["hit_rate_l10"] if side == "Over" else round(100.0 - sim["hit_rate_l10"], 1)
+
+                    val_metrics = evaluate_bet_value(model_prob, odds_val)
+
+                    if nv is not None:
+                        novig_prob = nv["novig_prob_over"] if side == "Over" else nv["novig_prob_under"]
+                        vig_str = f"{nv['vig_pct']}%"
+                        edge_novig = round(model_prob - novig_prob, 1)
+                    else:
+                        novig_prob = val_metrics["implied_prob"]
+                        vig_str = "N/D"
+                        edge_novig = val_metrics["edge_pct"]
+
+                    if val_metrics["ev_pct"] >= 8.0 and val_metrics["edge_pct"] >= 4.0:
+                        signal = "🔥 ERROR CLARO (EV+ Alto)"
+                    elif val_metrics["ev_pct"] > 0.0:
+                        signal = "✅ VALOR POSITIVO (EV+)"
+                    else:
+                        signal = "⚪ Sin Valor (EV-)"
+
+                    rows.append(
+                        {
+                            "Señal": signal,
+                            "Casa": book_title,
+                            "Mercado": metric_label,
+                            "Selección": f"{side} {line_val}",
+                            "Cuota Casa": round(odds_val, 2),
+                            "Cuota Justa": fair_odds,
+                            "Prob. Modelo (%)": model_prob,
+                            "Prob. No-Vig (%)": novig_prob,
+                            "Vig Casa": vig_str,
+                            "Edge Real (%)": edge_novig,
+                            "EV (%)": val_metrics["ev_pct"],
+                            "Hit Rate Temp (%)": hr_all,
+                            "Hit Rate L10 (%)": hr_l10,
+                            "Stake Kelly 1/4 (%)": val_metrics["kelly_quarter_pct"],
+                        }
+                    )
 
     if not rows:
         return pd.DataFrame()
 
     df_res = pd.DataFrame(rows)
-    df_res = df_res.sort_values(by=["EV (%)", "Edge (%)"], ascending=False).reset_index(drop=True)
+    df_res = df_res.sort_values(by=["EV (%)", "Edge Real (%)"], ascending=False).reset_index(drop=True)
     return df_res
 
 
 # ---------------------------------------------------------
-# CÁLCULOS ESTADÍSTICOS, PROYECCIONES Y LOGROS
+# CÁLCULOS ESTADÍSTICOS, PROYECCIONES, LOGROS Y MONTE CARLO
 # ---------------------------------------------------------
 def _get_effective_std(series: pd.Series, mean_val: float) -> float:
     raw_std = float(series.std(ddof=1)) if len(series) > 1 else np.nan
@@ -750,6 +1033,65 @@ def calculate_prop_probabilities(
         "fair_odds_over": fair_odds_over,
         "fair_odds_under": fair_odds_under,
         "model_used": "Poisson" if metric in DISCRETE_METRICS else "Normal Ponderado",
+    }
+
+
+def run_monte_carlo_minutes_sim(
+    df: pd.DataFrame,
+    metric: str,
+    target_line: float,
+    projected_minutes: float,
+    weight_recent: float = 0.40,
+    n_sims: int = 10000,
+) -> dict:
+    """
+    Proyección en dos etapas (Minutos Esperados x Producción por Minuto)
+    con simulación estocástica Monte Carlo de 10,000 escenarios.
+    """
+    valid_df = df[df["MIN"] > 0].copy()
+    if valid_df.empty:
+        valid_df = df.copy()
+
+    rates_all = valid_df[metric].astype(float) / valid_df["MIN"].replace(0, 1).astype(float)
+    rates_l10 = rates_all.head(10)
+
+    rate_mean_all = float(rates_all.mean())
+    rate_mean_l10 = float(rates_l10.mean())
+    proj_rate = (1 - weight_recent) * rate_mean_all + weight_recent * rate_mean_l10
+    rate_std = float(rates_all.std(ddof=1)) if len(rates_all) > 1 else max(proj_rate * 0.25, 0.05)
+    if pd.isna(rate_std) or rate_std <= 0:
+        rate_std = max(proj_rate * 0.25, 0.05)
+
+    min_std = float(valid_df["MIN"].std(ddof=1)) if len(valid_df) > 1 else 3.5
+    if pd.isna(min_std) or min_std <= 0:
+        min_std = 3.5
+    min_std = min(min_std, 6.0)
+
+    rng = np.random.default_rng(42)
+    sim_mins = np.clip(rng.normal(loc=projected_minutes, scale=min_std, size=n_sims), 0.0, 48.0)
+
+    if metric in DISCRETE_METRICS:
+        lambdas = np.maximum(sim_mins * proj_rate, 0.01)
+        sim_outcomes = rng.poisson(lam=lambdas).astype(float)
+    else:
+        sim_rates = np.maximum(rng.normal(loc=proj_rate, scale=rate_std, size=n_sims), 0.0)
+        sim_outcomes = sim_mins * sim_rates
+
+    prob_over = float((sim_outcomes > target_line).mean() * 100.0)
+    prob_under = 100.0 - prob_over
+
+    return {
+        "rate_per_min": round(proj_rate, 3),
+        "two_stage_mean": round(projected_minutes * proj_rate, 1),
+        "mc_mean": round(float(np.mean(sim_outcomes)), 1),
+        "mc_median": round(float(np.median(sim_outcomes)), 1),
+        "p10": round(float(np.percentile(sim_outcomes, 10)), 1),
+        "p90": round(float(np.percentile(sim_outcomes, 90)), 1),
+        "prob_over": round(prob_over, 1),
+        "prob_under": round(prob_under, 1),
+        "fair_odds_over": round(100.0 / prob_over, 2) if prob_over > 1.0 else 99.0,
+        "fair_odds_under": round(100.0 / prob_under, 2) if prob_under > 1.0 else 99.0,
+        "samples": sim_outcomes,
     }
 
 
@@ -934,16 +1276,159 @@ def calculate_milestones_analysis(df: pd.DataFrame, weight_recent: float = 0.40)
     return df_milestones
 
 
+@st.cache_data(ttl=1800)
+def build_team_correlation_matrix(
+    team_id: str,
+    roster_tuple: tuple[tuple[str, str], ...],
+    season: int,
+    metric: str = "PRA",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Construye la matriz de correlación de Pearson entre los jugadores de rotación
+    del mismo equipo para detectar sinergias de Same Game Parlay (SGP).
+    """
+    player_ids = [r[0] for r in roster_tuple]
+    player_names = {r[0]: r[1] for r in roster_tuple}
+
+    gamelogs: dict[str, pd.DataFrame] = {}
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        results = list(ex.map(lambda pid: _fetch_gamelog_raw(pid, season), player_ids))
+        for pid, df_gl in zip(player_ids, results):
+            if not df_gl.empty and len(df_gl) >= 5:
+                gamelogs[pid] = df_gl
+
+    if len(gamelogs) < 2:
+        return pd.DataFrame(), pd.DataFrame()
+
+    # Seleccionar los 6 jugadores con mayor promedio de minutos
+    ranked_pids = sorted(
+        gamelogs.keys(),
+        key=lambda pid: float(gamelogs[pid]["MIN"].mean()),
+        reverse=True,
+    )[:6]
+
+    merged = None
+    for pid in ranked_pids:
+        sub = gamelogs[pid][["Fecha", metric]].rename(columns={metric: player_names[pid]})
+        if merged is None:
+            merged = sub
+        else:
+            merged = pd.merge(merged, sub, on="Fecha", how="inner")
+
+    if merged is None or len(merged) < 4:
+        return pd.DataFrame(), pd.DataFrame()
+
+    value_df = merged.drop(columns=["Fecha"])
+    corr_mat = value_df.corr().round(2)
+
+    pairs = []
+    cols = list(corr_mat.columns)
+    for i in range(len(cols)):
+        for j in range(i + 1, len(cols)):
+            c_val = float(corr_mat.iloc[i, j])
+            if pd.isna(c_val):
+                continue
+            p1, p2 = cols[i], cols[j]
+            m1 = float(value_df[p1].mean())
+            m2 = float(value_df[p2].mean())
+            high_mask = value_df[p1] > m1
+            cond_m2 = float(value_df.loc[high_mask, p2].mean()) if high_mask.any() else m2
+            diff_m2 = round(cond_m2 - m2, 1)
+
+            if c_val >= 0.25:
+                rel = "🟢 Sinergia Positiva (SGP)"
+            elif c_val <= -0.25:
+                rel = "🔴 Canibalización (Inversa)"
+            else:
+                rel = "⚪ Independiente"
+
+            pairs.append(
+                {
+                    "Jugador A": p1,
+                    "Jugador B": p2,
+                    f"Correlación ({metric})": c_val,
+                    "Relación SGP": rel,
+                    f"Efecto en {p2} si {p1} supera media": f"{diff_m2:+.1f} {metric}",
+                    "Juegos Juntos": len(value_df),
+                }
+            )
+
+    df_pairs = pd.DataFrame(pairs).sort_values(by=f"Correlación ({metric})", ascending=False).reset_index(drop=True)
+    return corr_mat, df_pairs
+
+
+# ---------------------------------------------------------
+# BITÁCORA DE PICKS EV+ (SESSION STATE + CSV PERSISTENCE)
+# ---------------------------------------------------------
+JOURNAL_COLUMNS = [
+    "Fecha",
+    "Jugador",
+    "Equipo",
+    "Mercado",
+    "Selección",
+    "Casa",
+    "Cuota Tomada",
+    "Cuota Cierre",
+    "Prob. Modelo (%)",
+    "EV Inicial (%)",
+    "Stake (u)",
+    "Estado",
+]
+
+if "bet_journal" not in st.session_state:
+    st.session_state["bet_journal"] = pd.DataFrame(columns=JOURNAL_COLUMNS)
+
+
+def append_pick_to_journal(
+    date_str: str,
+    player: str,
+    team: str,
+    market: str,
+    selection: str,
+    book: str,
+    odds_taken: float,
+    model_prob: float,
+    ev_pct: float,
+    stake_u: float = 1.0,
+) -> None:
+    new_row = pd.DataFrame(
+        [
+            {
+                "Fecha": date_str,
+                "Jugador": player,
+                "Equipo": team,
+                "Mercado": market,
+                "Selección": selection,
+                "Casa": book,
+                "Cuota Tomada": round(float(odds_taken), 2),
+                "Cuota Cierre": round(float(odds_taken), 2),
+                "Prob. Modelo (%)": round(float(model_prob), 1),
+                "EV Inicial (%)": round(float(ev_pct), 1),
+                "Stake (u)": round(float(stake_u), 2),
+                "Estado": "Pendiente",
+            }
+        ]
+    )
+    st.session_state["bet_journal"] = pd.concat(
+        [new_row, st.session_state["bet_journal"]], ignore_index=True
+    )
+
+
 # ---------------------------------------------------------
 # INTERFAZ DE USUARIO (SIDEBAR Y PANEL PRINCIPAL)
 # ---------------------------------------------------------
-st.title("🏀 NBA Player Analytics & EV+ Odds Scanner")
-st.caption("Radar PRA por fecha, proyecciones estadísticas, logros (PTS, REB, AST, 3PM, DD/TD) y detección de errores de cuotas.")
+st.title("🏀 NBA Quantitative Analytics & EV+ Command Center")
+st.caption(
+    "Radar PRA por fecha • Parte Médico y Uso On/Off • Contexto Vegas & Fatiga B2B • "
+    "Monte Carlo 10K • Correlaciones SGP • Escáner EV+ No-Vig"
+)
 
 today_nba_date = datetime.now(NBA_TZ).date()
+injuries_global = fetch_nba_injuries()
+def_profiles_global = fetch_team_defensive_profiles()
 
 with st.sidebar:
-    st.header("⚙️ Selección de Jugador")
+    st.header("⚙️ Control Central")
 
     season_label = st.selectbox("Temporada NBA", list(SEASON_OPTIONS.keys()), index=0)
     selected_season = SEASON_OPTIONS[season_label]
@@ -962,15 +1447,19 @@ with st.sidebar:
 
     selected_team_id = None
     selected_team_obj = None
+    active_game_context = None
+    selected_context_date = today_nba_date
 
     if search_mode == "Partidos por Fecha (Cartelera)":
         col_d1, col_d2 = st.columns([3, 1])
         with col_d1:
             sidebar_date = st.date_input("Fecha de partidos", value=today_nba_date, key="sidebar_date")
+            selected_context_date = sidebar_date
         with col_d2:
             st.write("")
-            if st.button("🔄", key="refresh_sb_games", help="Actualizar partidos desde ESPN"):
+            if st.button("🔄", key="refresh_sb_games", help="Actualizar partidos y lesiones desde ESPN"):
                 fetch_scoreboard_by_date.clear()
+                fetch_nba_injuries.clear()
 
         target_yyyymmdd = sidebar_date.strftime("%Y%m%d")
         slate_games = fetch_scoreboard_by_date(target_yyyymmdd)
@@ -979,6 +1468,7 @@ with st.sidebar:
             game_labels = [g["label"] for g in slate_games]
             chosen_game_label = st.selectbox("Partido", game_labels)
             game_obj = next(g for g in slate_games if g["label"] == chosen_game_label)
+            active_game_context = game_obj
 
             team_choice = st.radio(
                 "Equipo del partido",
@@ -1014,14 +1504,27 @@ with st.sidebar:
         selected_team_obj = next(t for t in teams_list if t["name"] == chosen_team_name)
         selected_team_id = selected_team_obj["id"]
 
+        # Intentar localizar si el equipo juega hoy para mantener contexto automático
+        today_games_auto = fetch_scoreboard_by_date(today_nba_date.strftime("%Y%m%d"))
+        for g in today_games_auto:
+            if selected_team_id in {g["home_id"], g["away_id"]}:
+                active_game_context = g
+                break
+
     roster = fetch_team_roster(selected_team_id)
     if not roster:
         st.warning("No se encontró plantilla activa para este equipo.")
         st.stop()
 
-    player_names = [f"{p['name']} (#{p['jersey']} - {p['position']})" for p in roster]
-    chosen_player_label = st.selectbox("Jugador", player_names)
-    player_obj = roster[player_names.index(chosen_player_label)]
+    # Etiquetar estado físico directamente en el selector de jugadores
+    player_labels = []
+    for p in roster:
+        inj = lookup_player_injury(injuries_global, p["id"], p["name"])
+        inj_suffix = f" [{inj['status'].upper()}]" if inj else ""
+        player_labels.append(f"{p['name']} (#{p['jersey']} - {p['position']}){inj_suffix}")
+
+    chosen_player_label = st.selectbox("Jugador", player_labels)
+    player_obj = roster[player_labels.index(chosen_player_label)]
 
     st.divider()
     st.subheader("🎯 Parámetros del Modelo")
@@ -1051,152 +1554,9 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------
-# APARTADO: RADAR PRA DE LA JORNADA (JUGADORES Y PARTIDOS POR FECHA)
+# CARGA DE DATOS DEL JUGADOR SELECCIONADO
 # ---------------------------------------------------------
-st.markdown("## 🗓️ Radar PRA de la Jornada: Jugadores y Partidos por Fecha")
-st.caption(
-    "Selecciona una fecha para consultar los partidos del día y el rendimiento **PRA (Puntos + Rebotes + Asistencias)** "
-    "en vivo, finalizado y proyectado de todos los jugadores participantes."
-)
-
-pra_ctrl1, pra_ctrl2, pra_ctrl3, pra_ctrl4 = st.columns([1.3, 2.2, 1.5, 0.8])
-
-with pra_ctrl1:
-    pra_board_date = st.date_input(
-        "Seleccionar fecha",
-        value=today_nba_date,
-        key="pra_board_date_picker",
-    )
-
-pra_date_str = pra_board_date.strftime("%Y%m%d")
-daily_games = fetch_scoreboard_by_date(pra_date_str)
-
-with pra_ctrl2:
-    if daily_games:
-        game_filter_options = ["Todos los partidos del día"] + [g["label"] for g in daily_games]
-        chosen_pra_game = st.selectbox(
-            f"Partidos del {pra_board_date.strftime('%d/%m/%Y')} ({len(daily_games)})",
-            game_filter_options,
-            key="pra_board_game_filter",
-        )
-    else:
-        chosen_pra_game = "Todos los partidos del día"
-        st.selectbox(
-            f"Partidos del {pra_board_date.strftime('%d/%m/%Y')} (0)",
-            ["Sin partidos programados"],
-            disabled=True,
-        )
-
-with pra_ctrl3:
-    only_active_rotation = st.checkbox(
-        "Solo jugadores activos en temporada",
-        value=True,
-        help="Oculta jugadores sin minutos jugados aún en la temporada seleccionada.",
-    )
-
-with pra_ctrl4:
-    st.write("")
-    if st.button("🔄 Actualizar", key="refresh_pra_board", help="Refrescar marcadores y estadísticas PRA"):
-        fetch_scoreboard_by_date.clear()
-        build_daily_pra_board.clear()
-
-if not daily_games:
-    st.info(
-        f"📅 No hay partidos de la NBA programados para el **{pra_board_date.strftime('%Y-%m-%d')}**. "
-        "Selecciona otra fecha en el calendario de arriba para explorar la cartelera."
-    )
-else:
-    if chosen_pra_game == "Todos los partidos del día":
-        selected_event_ids = tuple(g["event_id"] for g in daily_games)
-    else:
-        matched_g = next((g for g in daily_games if g["label"] == chosen_pra_game), None)
-        selected_event_ids = (matched_g["event_id"],) if matched_g else tuple()
-
-    with st.spinner(f"Cargando jugadores y métricas PRA del {pra_board_date.strftime('%Y-%m-%d')}..."):
-        df_pra_board = build_daily_pra_board(
-            pra_date_str,
-            selected_event_ids,
-            selected_season,
-            weight_recent=recent_weight,
-        )
-
-    if df_pra_board.empty:
-        st.warning("No se encontraron registros de jugadores para los partidos seleccionados.")
-    else:
-        df_pra_view = df_pra_board.copy()
-        if only_active_rotation:
-            df_pra_view = df_pra_view[
-                (df_pra_view["PJ"] > 0) | (df_pra_view["PRA Partido (Vivo/Final)"].notna())
-            ].reset_index(drop=True)
-
-        # Métricas resumen de la jornada
-        m_col1, m_col2, m_col3, m_col4 = st.columns(4)
-        m_col1.metric("Partidos en Cartelera", f"{len(daily_games)}")
-        m_col2.metric("Jugadores Listados", f"{len(df_pra_view)}")
-
-        if not df_pra_view.empty:
-            top_proj_row = df_pra_view.sort_values("PRA Proyectado", ascending=False).iloc[0]
-            m_col3.metric(
-                "Mayor PRA Proyectado",
-                f"{top_proj_row['PRA Proyectado']} PRA",
-                f"{top_proj_row['Jugador']} ({top_proj_row['Equipo']})",
-            )
-
-            live_subset = df_pra_view[df_pra_view["PRA Partido (Vivo/Final)"].notna()]
-            if not live_subset.empty:
-                top_live_row = live_subset.sort_values("PRA Partido (Vivo/Final)", ascending=False).iloc[0]
-                m_col4.metric(
-                    "Líder PRA en Vivo / Final",
-                    f"{top_live_row['PRA Partido (Vivo/Final)']} PRA",
-                    f"{top_live_row['Jugador']} ({top_live_row['Equipo']})",
-                )
-            else:
-                m_col4.metric("Estado de Jornada", "Pre-partido", "Sin juegos iniciados aún")
-
-        st.dataframe(
-            df_pra_view,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "PRA Partido (Vivo/Final)": st.column_config.NumberColumn(
-                    "PRA Partido (Vivo/Final)",
-                    format="%.1f",
-                    help="Suma real de Puntos + Rebotes + Asistencias en el partido del día (si ya inició o finalizó).",
-                ),
-                "PRA Proyectado": st.column_config.NumberColumn(
-                    "PRA Proyectado",
-                    format="%.1f",
-                ),
-                "PRA Temp.": st.column_config.NumberColumn(
-                    "PRA Temp.",
-                    format="%.1f",
-                ),
-                "PRA L10": st.column_config.NumberColumn(
-                    "PRA L10",
-                    format="%.1f",
-                ),
-                "PRA L5": st.column_config.NumberColumn(
-                    "PRA L5",
-                    format="%.1f",
-                ),
-            },
-        )
-
-        pra_csv = df_pra_view.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            label=f"⬇️ Descargar Tabla PRA del {pra_board_date.strftime('%Y-%m-%d')} (CSV)",
-            data=pra_csv,
-            file_name=f"NBA_PRA_Jornada_{pra_date_str}.csv",
-            mime="text/csv",
-            key="download_pra_board_csv",
-        )
-
-st.divider()
-
-# ---------------------------------------------------------
-# CARGA DE DATOS DEL JUGADOR SELECCIONADO (ANÁLISIS INDIVIDUAL)
-# ---------------------------------------------------------
-with st.spinner(f"Analizando estadísticas individuales de {player_obj['name']}..."):
+with st.spinner(f"Cargando perfil cuantitativo de {player_obj['name']}..."):
     df_games = fetch_player_gamelog(player_obj["id"], selected_season)
 
 if df_games.empty:
@@ -1215,366 +1575,1088 @@ if df_filtered.empty:
     st.warning(f"No hay partidos registrados bajo el filtro '{location_filter}'.")
     st.stop()
 
-# ---------------------------------------------------------
-# CABECERA DEL PERFIL DEL JUGADOR
-# ---------------------------------------------------------
-col_img, col_bio, col_team = st.columns([1.2, 4.8, 1.5])
+player_injury = lookup_player_injury(injuries_global, player_obj["id"], player_obj["name"])
 
-with col_img:
-    if player_obj["headshot"]:
-        st.image(player_obj["headshot"], width=120)
+# Determinar oponente y contexto del partido actual/próximo
+opponent_abbr = None
+opponent_id = None
+opponent_name = None
+is_next_home = None
+
+if active_game_context and selected_team_id:
+    if selected_team_id == active_game_context["home_id"]:
+        opponent_abbr = active_game_context["away_abbr"]
+        opponent_id = active_game_context["away_id"]
+        opponent_name = active_game_context["away_name"]
+        is_next_home = True
     else:
-        st.markdown("### 🏀")
-
-with col_bio:
-    st.subheader(f"{player_obj['name']}  |  #{player_obj['jersey']}")
-    st.markdown(
-        f"**Equipo:** {selected_team_obj['name'] if selected_team_obj else ''}  •  "
-        f"**Posición:** {player_obj['position']}  •  "
-        f"**Edad:** {player_obj['age']}  •  "
-        f"**Estatura/Peso:** {player_obj['height']} / {player_obj['weight']}"
-    )
-    st.markdown(f"**Partidos analizados ({location_filter}):** `{len(df_filtered)}` juegos en {season_label}")
-
-with col_team:
-    if selected_team_obj and selected_team_obj.get("logo"):
-        st.image(selected_team_obj["logo"], width=85)
-
-st.divider()
+        opponent_abbr = active_game_context["home_abbr"]
+        opponent_id = active_game_context["home_id"]
+        opponent_name = active_game_context["home_name"]
+        is_next_home = False
 
 # ---------------------------------------------------------
-# TARJETAS DE PROMEDIOS (TEMPORADA VS ÚLTIMOS 5 PARTIDOS)
+# CABECERA EJECUTIVA DEL PERFIL DEL JUGADOR
 # ---------------------------------------------------------
-st.markdown("### 📊 Promedios Generales vs. Forma Reciente (Últimos 5 Juegos)")
+with st.container():
+    col_img, col_bio, col_ctx, col_team = st.columns([1.1, 4.2, 2.5, 1.2])
 
-df_l5 = df_filtered.head(5)
-kpi_cols = st.columns(7)
+    with col_img:
+        if player_obj["headshot"]:
+            st.image(player_obj["headshot"], width=112)
+        else:
+            st.markdown("### 🏀")
 
-kpi_specs = [
-    ("PTS", "Puntos"),
-    ("REB", "Rebotes"),
-    ("AST", "Asistencias"),
-    ("PRA", "Pts+Reb+Ast"),
-    ("3PM", "Triples"),
-    ("STOCKS", "Rob+Tap"),
-    ("MIN", "Minutos"),
-]
+    with col_bio:
+        if player_injury:
+            badge_cls = "badge-out" if player_injury["severity"] == "out" else "badge-gtd"
+            badge_txt = f"{player_injury['tag']} — {player_injury['detail']}"
+        else:
+            badge_cls = "badge-healthy"
+            badge_txt = "🟢 Activo / Disponible"
 
-for idx, (col_key, label) in enumerate(kpi_specs):
-    season_avg = df_filtered[col_key].mean()
-    l5_avg = df_l5[col_key].mean()
-    delta_val = l5_avg - season_avg
-    kpi_cols[idx].metric(
-        label=label,
-        value=f"{season_avg:.1f}",
-        delta=f"{delta_val:+.1f} (L5)",
-    )
-
-eff_cols = st.columns(5)
-eff_cols[0].metric("FG% (Campo)", f"{df_filtered['FG%'].mean():.1f}%")
-eff_cols[1].metric("3P% (Triples)", f"{df_filtered['3P%'].mean():.1f}%")
-eff_cols[2].metric("FT% (Libres)", f"{df_filtered['FT%'].mean():.1f}%")
-eff_cols[3].metric("Doble-Doble %", f"{df_filtered['DD'].mean() * 100:.1f}%")
-eff_cols[4].metric("Triple-Doble %", f"{df_filtered['TD'].mean() * 100:.1f}%")
-
-st.divider()
-
-# ---------------------------------------------------------
-# ANÁLISIS PREDICTIVO: ¿QUÉ SE ESPERA DEL JUGADOR?
-# ---------------------------------------------------------
-st.markdown("### 🔮 Análisis Predictivo: ¿Qué se espera del jugador?")
-
-df_expectations = generate_player_expectations(df_filtered, weight_recent=recent_weight)
-df_milestones = calculate_milestones_analysis(df_filtered, weight_recent=recent_weight)
-
-exp_map = dict(zip(df_expectations["Categoría"], df_expectations["Proyección Esperada"]))
-floor_map = dict(zip(df_expectations["Categoría"], df_expectations["Piso Seguro (75%)"]))
-
-top_picks = df_milestones[
-    (df_milestones["Probabilidad (%)"] >= 65.0) & (df_milestones["Hit Rate L10 (%)"] >= 60.0)
-].head(4)
-
-summary_lines = [
-    f"**Línea Estadística Esperada para {player_obj['name']}:** "
-    f"**{exp_map['Puntos (PTS)']} PTS** (piso {floor_map['Puntos (PTS)']})  |  "
-    f"**{exp_map['Rebotes (REB)']} REB** (piso {floor_map['Rebotes (REB)']})  |  "
-    f"**{exp_map['Asistencias (AST)']} AST** (piso {floor_map['Asistencias (AST)']})  |  "
-    f"**{exp_map['Triples Anotados (3PM)']} Triples**  |  "
-    f"**{exp_map['Puntos + Rebotes + Asist. (PRA)']} PRA**"
-]
-
-if not top_picks.empty:
-    picks_str = "  •  ".join(
-        [
-            f"**{r['Logro / Hito']}** (Prob: {r['Probabilidad (%)']}% | L10: {r['Hit Rate L10 (%)']}%)"
-            for _, r in top_picks.iterrows()
-        ]
-    )
-    summary_lines.append(f"**Logros con mayor respaldo estadístico:** {picks_str}")
-
-st.success("\n\n".join(summary_lines))
-
-tab_proj, tab_milestones = st.tabs(
-    ["📈 Proyecciones por Estadística (PTS, REB, AST, 3PM)", "🏆 Radar de Logros e Hitos (Dobles-Dobles y Escalones)"]
-)
-
-with tab_proj:
-    st.caption(
-        "El **Piso Seguro (75%)** indica el valor mínimo que el jugador supera en aproximadamente 3 de cada 4 partidos "
-        "según su distribución estadística y forma reciente."
-    )
-    st.dataframe(df_expectations, use_container_width=True, hide_index=True)
-
-with tab_milestones:
-    filter_cat = st.selectbox(
-        "Filtrar logros por categoría",
-        ["Todos los Logros", "Puntos", "Rebotes", "Asistencias", "Triples", "Combinadas y Defensa", "Especiales (DD / TD)"],
-        index=0,
-    )
-
-    df_m_view = df_milestones.copy()
-    if filter_cat != "Todos los Logros":
-        df_m_view = df_m_view[df_m_view["Categoría"] == filter_cat]
-
-    st.dataframe(
-        df_m_view,
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "Probabilidad (%)": st.column_config.ProgressColumn(
-                "Probabilidad (%)", min_value=0, max_value=100, format="%.1f%%"
-            ),
-            "Hit Rate L10 (%)": st.column_config.ProgressColumn(
-                "Hit Rate L10 (%)", min_value=0, max_value=100, format="%.1f%%"
-            ),
-        },
-    )
-
-st.divider()
-
-# ---------------------------------------------------------
-# ESCÁNER DE CUOTAS Y DETECCIÓN DE ERRORES (EV+)
-# ---------------------------------------------------------
-st.markdown("### 💰 Escáner de Cuotas y Detección de Errores (Value Bets / EV+)")
-st.caption(
-    "Compara las cuotas ofrecidas por las casas de apuestas contra la probabilidad estadística del modelo. "
-    "Un **EV% positivo** y un **Edge% > 3%** indican una cuota mal calibrada a favor del apostador."
-)
-
-if not active_odds_key:
-    st.info(
-        "🔑 **Modo sin API Key activa:** Puedes ingresar cuotas manualmente en el **Simulador de Líneas** de abajo "
-        "para calcular el **EV%** y el **Stake Kelly**, o configurar `ODDS_API_KEY` en los Secrets de Streamlit "
-        "para escanear automáticamente DraftKings, FanDuel, BetMGM y otras casas."
-    )
-else:
-    col_opt1, col_opt2, col_opt3 = st.columns([1.5, 1.5, 2.0])
-    with col_opt1:
-        regions_sel = st.selectbox(
-            "Región de Casas de Apuestas",
-            ["us,eu", "us", "eu", "uk"],
-            index=0,
-            help="'us,eu' incluye casas americanas (DraftKings, FanDuel, BetMGM) y europeas.",
+        st.markdown(
+            f"### {player_obj['name']} &nbsp; `#{player_obj['jersey']}` &nbsp; "
+            f"<span class='{badge_cls}'>{badge_txt}</span>",
+            unsafe_allow_html=True,
         )
-    with col_opt2:
-        only_ev_plus = st.checkbox("Mostrar solo errores con valor (EV+ > 0%)", value=False)
-    with col_opt3:
+        st.markdown(
+            f"**Franquicia:** {selected_team_obj['name'] if selected_team_obj else ''} ({selected_team_obj.get('abbr', '')})  •  "
+            f"**Pos:** {player_obj['position']}  •  **Edad:** {player_obj['age']}  •  "
+            f"**Físico:** {player_obj['height']} / {player_obj['weight']}"
+        )
+        st.caption(
+            f"Muestra activa ({location_filter}): {len(df_filtered)} partidos en {season_label}  •  "
+            f"Índice Uso (36m): {df_filtered['Uso_36m'].mean():.1f}"
+        )
+
+    with col_ctx:
+        if active_game_context:
+            loc_str = "Local (vs)" if is_next_home else "Visitante (@)"
+            st.markdown(f"**Próximo / Partido Activo:**\n`{active_game_context['matchup']}` ({loc_str})")
+            ou_txt = f"{active_game_context['over_under']}" if active_game_context.get("over_under") else "N/D"
+            sp_txt = active_game_context.get("odds_details") or (
+                f"{active_game_context['spread']}" if active_game_context.get("spread") is not None else "N/D"
+            )
+            st.markdown(f"**Total Vegas:** `{ou_txt}`  •  **Línea:** `{sp_txt}`")
+        else:
+            st.markdown("**Contexto de Cartelera:**\nSin partido programado en la fecha seleccionada.")
+
+    with col_team:
+        if selected_team_obj and selected_team_obj.get("logo"):
+            st.image(selected_team_obj["logo"], width=80)
+
+# ---------------------------------------------------------
+# NAVEGACIÓN MODULAR POR PESTAÑAS EJECUTIVAS
+# ---------------------------------------------------------
+(
+    tab_daily_pra,
+    tab_profile_proj,
+    tab_context_mc,
+    tab_sgp_corr,
+    tab_odds_ev,
+    tab_journal,
+    tab_gamelog,
+) = st.tabs(
+    [
+        "🗓️ Radar PRA Jornada",
+        "📊 Proyecciones y Logros",
+        "🧠 Contexto, Lesiones On/Off y Monte Carlo",
+        "🔗 Correlaciones SGP",
+        "💰 Cuotas EV+ (No-Vig) y Simulador",
+        "📒 Bitácora ROI / CLV",
+        "📋 Game Log Completo",
+    ]
+)
+
+# =========================================================
+# PESTAÑA 1: RADAR PRA DE LA JORNADA POR FECHA
+# =========================================================
+with tab_daily_pra:
+    st.markdown("### 🗓️ Radar PRA de la Jornada: Jugadores y Partidos por Fecha")
+    st.caption(
+        "Consulta los partidos de cualquier fecha y el rendimiento **PRA (Puntos + Rebotes + Asistencias)** "
+        "en vivo, finalizado y proyectado junto con el parte médico oficial."
+    )
+
+    pra_ctrl1, pra_ctrl2, pra_ctrl3, pra_ctrl4, pra_ctrl5 = st.columns([1.2, 2.0, 1.3, 1.3, 0.8])
+
+    with pra_ctrl1:
+        pra_board_date = st.date_input(
+            "Seleccionar fecha",
+            value=selected_context_date,
+            key="pra_board_date_picker",
+        )
+
+    pra_date_str = pra_board_date.strftime("%Y%m%d")
+    daily_games = fetch_scoreboard_by_date(pra_date_str)
+
+    with pra_ctrl2:
+        if daily_games:
+            game_filter_options = ["Todos los partidos del día"] + [g["label"] for g in daily_games]
+            chosen_pra_game = st.selectbox(
+                f"Partidos del {pra_board_date.strftime('%d/%m/%Y')} ({len(daily_games)})",
+                game_filter_options,
+                key="pra_board_game_filter",
+            )
+        else:
+            chosen_pra_game = "Todos los partidos del día"
+            st.selectbox(
+                f"Partidos del {pra_board_date.strftime('%d/%m/%Y')} (0)",
+                ["Sin partidos programados"],
+                disabled=True,
+            )
+
+    with pra_ctrl3:
+        only_active_rotation = st.checkbox(
+            "Solo jugadores con PJ > 0",
+            value=True,
+            help="Oculta jugadores sin partidos jugados en la temporada seleccionada.",
+        )
+
+    with pra_ctrl4:
+        hide_injured_out = st.checkbox(
+            "Ocultar lesionados (OUT)",
+            value=False,
+            help="Filtra jugadores descartados oficialmente en el parte médico de ESPN.",
+        )
+
+    with pra_ctrl5:
         st.write("")
-        scan_clicked = st.button("🔍 Escanear Cuotas de Hoy y Buscar Errores (EV+)", type="primary")
+        if st.button("🔄", key="refresh_pra_board", help="Refrescar marcadores, lesiones y PRA"):
+            fetch_scoreboard_by_date.clear()
+            build_daily_pra_board.clear()
+            fetch_nba_injuries.clear()
 
-    if scan_clicked:
-        with st.spinner("Consultando líneas y cuotas de Player Props en tiempo real..."):
-            events_list, status_msg = fetch_odds_api_events(active_odds_key)
-            if not events_list:
-                st.error(status_msg or "No se encontraron partidos activos en The Odds API.")
-            else:
-                team_nick = _normalize_text(selected_team_obj.get("nickname", "")) if selected_team_obj else ""
-                matched_event = None
-                for ev in events_list:
-                    h_norm = _normalize_text(ev.get("home_team", ""))
-                    a_norm = _normalize_text(ev.get("away_team", ""))
-                    if team_nick and (team_nick in h_norm or team_nick in a_norm):
-                        matched_event = ev
-                        break
+    if not daily_games:
+        st.info(
+            f"📅 No hay partidos de la NBA programados para el **{pra_board_date.strftime('%Y-%m-%d')}**. "
+            "Selecciona otra fecha en el calendario de arriba para explorar la cartelera."
+        )
+    else:
+        if chosen_pra_game == "Todos los partidos del día":
+            selected_event_ids = tuple(g["event_id"] for g in daily_games)
+        else:
+            matched_g = next((g for g in daily_games if g["label"] == chosen_pra_game), None)
+            selected_event_ids = (matched_g["event_id"],) if matched_g else tuple()
 
-                if not matched_event:
-                    st.warning(
-                        f"El equipo **{selected_team_obj['name']}** no tiene un partido abierto con mercados "
-                        "de Player Props publicados en este momento (las casas suelen abrirlos horas antes del salto inicial)."
+        with st.spinner(f"Construyendo tablero PRA del {pra_board_date.strftime('%Y-%m-%d')}..."):
+            df_pra_board = build_daily_pra_board(
+                pra_date_str,
+                selected_event_ids,
+                selected_season,
+                weight_recent=recent_weight,
+            )
+
+        if df_pra_board.empty:
+            st.warning("No se encontraron registros de jugadores para los partidos seleccionados.")
+        else:
+            df_pra_view = df_pra_board.copy()
+            if only_active_rotation:
+                df_pra_view = df_pra_view[
+                    (df_pra_view["PJ"] > 0) | (df_pra_view["PRA Partido (Vivo/Final)"].notna())
+                ].reset_index(drop=True)
+            if hide_injured_out:
+                df_pra_view = df_pra_view[~df_pra_view["_is_out"]].reset_index(drop=True)
+
+            display_pra_cols = [c for c in df_pra_view.columns if c != "_is_out"]
+
+            m_col1, m_col2, m_col3, m_col4 = st.columns(4)
+            m_col1.metric("Partidos en Cartelera", f"{len(daily_games)}")
+            m_col2.metric("Jugadores Listados", f"{len(df_pra_view)}")
+
+            if not df_pra_view.empty:
+                top_proj_row = df_pra_view.sort_values("PRA Proyectado", ascending=False).iloc[0]
+                m_col3.metric(
+                    "Mayor PRA Proyectado",
+                    f"{top_proj_row['PRA Proyectado']} PRA",
+                    f"{top_proj_row['Jugador']} ({top_proj_row['Equipo']})",
+                )
+
+                live_subset = df_pra_view[df_pra_view["PRA Partido (Vivo/Final)"].notna()]
+                if not live_subset.empty:
+                    top_live_row = live_subset.sort_values("PRA Partido (Vivo/Final)", ascending=False).iloc[0]
+                    m_col4.metric(
+                        "Líder PRA en Vivo / Final",
+                        f"{top_live_row['PRA Partido (Vivo/Final)']} PRA",
+                        f"{top_live_row['Jugador']} ({top_live_row['Equipo']})",
                     )
                 else:
-                    event_data, quota_msg = fetch_event_player_props(
-                        active_odds_key, matched_event["id"], regions=regions_sel
-                    )
-                    st.caption(f"Partido detectado: **{matched_event['away_team']} @ {matched_event['home_team']}**  •  {quota_msg}")
+                    m_col4.metric("Estado de Jornada", "Pre-partido", "Sin juegos iniciados aún")
 
-                    df_odds_scan = parse_and_scan_player_odds(
-                        event_data, player_obj["name"], df_filtered, weight_recent=recent_weight
-                    )
+            st.dataframe(
+                df_pra_view[display_pra_cols],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "PRA Partido (Vivo/Final)": st.column_config.NumberColumn(
+                        "PRA Partido (Vivo/Final)",
+                        format="%.1f",
+                    ),
+                    "PRA Proyectado": st.column_config.NumberColumn("PRA Proyectado", format="%.1f"),
+                    "PRA Temp.": st.column_config.NumberColumn("PRA Temp.", format="%.1f"),
+                    "PRA L10": st.column_config.NumberColumn("PRA L10", format="%.1f"),
+                    "PRA L5": st.column_config.NumberColumn("PRA L5", format="%.1f"),
+                },
+            )
 
-                    if df_odds_scan.empty:
-                        st.warning(
-                            f"Aún no hay cuotas publicadas específicamente para **{player_obj['name']}** "
-                            "en este partido (puede estar marcado como cuestionable/lesionado o las líneas aún no abren)."
-                        )
-                    else:
-                        if only_ev_plus:
-                            df_odds_scan = df_odds_scan[df_odds_scan["EV (%)"] > 0.0].reset_index(drop=True)
+            pra_csv = df_pra_view[display_pra_cols].to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label=f"⬇️ Descargar Tabla PRA del {pra_board_date.strftime('%Y-%m-%d')} (CSV)",
+                data=pra_csv,
+                file_name=f"NBA_PRA_Jornada_{pra_date_str}.csv",
+                mime="text/csv",
+                key="download_pra_board_csv",
+            )
 
-                        ev_count = int((df_odds_scan["EV (%)"] > 0.0).sum())
-                        if ev_count > 0:
-                            best_bet = df_odds_scan.iloc[0]
-                            st.success(
-                                f"🚨 **Se detectaron {ev_count} cuotas con Valor Esperado Positivo (EV+)** para {player_obj['name']}. "
-                                f"Mejor oportunidad: **{best_bet['Mercado']} — {best_bet['Selección']}** en **{best_bet['Casa']}** "
-                                f"a cuota **{best_bet['Cuota Casa']}** (Cuota justa: {best_bet['Cuota Justa']} | "
-                                f"**EV: +{best_bet['EV (%)']}%** | Edge: +{best_bet['Edge (%)']}%)."
-                            )
-                        else:
-                            st.info("No se detectaron cuotas con EV+ bajo los parámetros actuales.")
+# =========================================================
+# PESTAÑA 2: PROYECCIONES Y RADAR DE LOGROS (DD / TD)
+# =========================================================
+with tab_profile_proj:
+    st.markdown("### 📊 Promedios Generales vs. Forma Reciente (Últimos 5 Juegos)")
 
-                        st.dataframe(df_odds_scan, use_container_width=True, hide_index=True)
+    df_l5 = df_filtered.head(5)
+    kpi_cols = st.columns(7)
 
-st.divider()
-
-# ---------------------------------------------------------
-# SIMULADOR CUANTITATIVO OVER / UNDER + EVALUADOR MANUAL EV+
-# ---------------------------------------------------------
-st.markdown("### 🎯 Simulador Personalizado de Líneas (Over / Under) y Evaluador Manual de Cuotas")
-
-sim_col1, sim_col2 = st.columns([1.25, 2.25])
-
-available_metrics = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "STOCKS", "STL", "BLK"]
-
-with sim_col1:
-    selected_metric = st.selectbox("Estadística a evaluar", available_metrics, index=0)
-    default_line = round(float(df_filtered[selected_metric].mean()) * 2) / 2
-    target_line = st.number_input(
-        f"Línea objetivo ({selected_metric})",
-        min_value=0.0,
-        max_value=100.0,
-        value=max(0.5, default_line - 0.5),
-        step=0.5,
-    )
-
-    sim_results = calculate_prop_probabilities(
-        df_filtered, selected_metric, target_line, weight_recent=recent_weight
-    )
-
-    st.markdown(f"**Modelo aplicado:** `{sim_results['model_used']}`  •  **Proyección:** `{sim_results['projected_mean']}`")
-
-    p_col1, p_col2 = st.columns(2)
-    p_col1.metric(
-        f"Prob. OVER {target_line}",
-        f"{sim_results['prob_over']}%",
-        f"Cuota justa: {sim_results['fair_odds_over']}",
-    )
-    p_col2.metric(
-        f"Prob. UNDER {target_line}",
-        f"{sim_results['prob_under']}%",
-        f"Cuota justa: {sim_results['fair_odds_under']}",
-    )
-
-    st.markdown("**Comprobar cuota de tu casa de apuestas:**")
-    odds_in1, odds_in2 = st.columns(2)
-    book_odds_over = odds_in1.number_input("Cuota OVER (Decimal)", min_value=1.01, max_value=50.0, value=1.87, step=0.02)
-    book_odds_under = odds_in2.number_input("Cuota UNDER (Decimal)", min_value=1.01, max_value=50.0, value=1.87, step=0.02)
-
-    ev_over = evaluate_bet_value(sim_results["prob_over"], book_odds_over)
-    ev_under = evaluate_bet_value(sim_results["prob_under"], book_odds_under)
-    vig_pct = round(((1 / book_odds_over) + (1 / book_odds_under) - 1) * 100, 2)
-
-    if ev_over["is_value"]:
-        st.success(
-            f"✅ **VALOR EN OVER {target_line}:** EV **+{ev_over['ev_pct']}%** | "
-            f"Edge **+{ev_over['edge_pct']}%** | Stake Kelly 1/4: **{ev_over['kelly_quarter_pct']}%**"
-        )
-    elif ev_under["is_value"]:
-        st.success(
-            f"✅ **VALOR EN UNDER {target_line}:** EV **+{ev_under['ev_pct']}%** | "
-            f"Edge **+{ev_under['edge_pct']}%** | Stake Kelly 1/4: **{ev_under['kelly_quarter_pct']}%**"
-        )
-    else:
-        st.caption(
-            f"Sin valor matemático (EV Over: {ev_over['ev_pct']}% | EV Under: {ev_under['ev_pct']}% | Comisión/Vig de la casa: {vig_pct}%)."
-        )
-
-    st.info(
-        f"**Hit Rate Histórico (Superó {target_line}):**\n"
-        f"- Temporada: **{sim_results['hit_rate_all']}%** ({int((df_filtered[selected_metric] > target_line).sum())}/{len(df_filtered)})\n"
-        f"- Últimos 10: **{sim_results['hit_rate_l10']}%**\n"
-        f"- Últimos 5: **{sim_results['hit_rate_l5']}%**"
-    )
-
-with sim_col2:
-    plot_df = df_filtered.head(sample_window).iloc[::-1].copy()
-    plot_df["Etiqueta"] = plot_df["Fecha"].str[5:] + " " + plot_df["Rival"]
-
-    bar_colors = [
-        "#00C853" if val > target_line else "#FF5252"
-        for val in plot_df[selected_metric]
+    kpi_specs = [
+        ("PTS", "Puntos"),
+        ("REB", "Rebotes"),
+        ("AST", "Asistencias"),
+        ("PRA", "Pts+Reb+Ast"),
+        ("3PM", "Triples"),
+        ("STOCKS", "Rob+Tap"),
+        ("MIN", "Minutos"),
     ]
 
-    fig = go.Figure()
-    fig.add_trace(
-        go.Bar(
-            x=plot_df["Etiqueta"],
-            y=plot_df[selected_metric],
-            marker_color=bar_colors,
-            text=plot_df[selected_metric],
-            textposition="outside",
-            name=selected_metric,
+    for idx, (col_key, label) in enumerate(kpi_specs):
+        season_avg = df_filtered[col_key].mean()
+        l5_avg = df_l5[col_key].mean()
+        delta_val = l5_avg - season_avg
+        kpi_cols[idx].metric(
+            label=label,
+            value=f"{season_avg:.1f}",
+            delta=f"{delta_val:+.1f} (L5)",
         )
+
+    eff_cols = st.columns(6)
+    eff_cols[0].metric("FG% (Campo)", f"{df_filtered['FG%'].mean():.1f}%")
+    eff_cols[1].metric("3P% (Triples)", f"{df_filtered['3P%'].mean():.1f}%")
+    eff_cols[2].metric("FT% (Libres)", f"{df_filtered['FT%'].mean():.1f}%")
+    eff_cols[3].metric("Índice Uso (36m)", f"{df_filtered['Uso_36m'].mean():.1f}")
+    eff_cols[4].metric("Doble-Doble %", f"{df_filtered['DD'].mean() * 100:.1f}%")
+    eff_cols[5].metric("Triple-Doble %", f"{df_filtered['TD'].mean() * 100:.1f}%")
+
+    st.divider()
+    st.markdown("### 🔮 Análisis Predictivo: ¿Qué se espera del jugador?")
+
+    df_expectations = generate_player_expectations(df_filtered, weight_recent=recent_weight)
+    df_milestones = calculate_milestones_analysis(df_filtered, weight_recent=recent_weight)
+
+    exp_map = dict(zip(df_expectations["Categoría"], df_expectations["Proyección Esperada"]))
+    floor_map = dict(zip(df_expectations["Categoría"], df_expectations["Piso Seguro (75%)"]))
+
+    top_picks = df_milestones[
+        (df_milestones["Probabilidad (%)"] >= 65.0) & (df_milestones["Hit Rate L10 (%)"] >= 60.0)
+    ].head(4)
+
+    summary_lines = [
+        f"**Línea Estadística Esperada para {player_obj['name']}:** "
+        f"**{exp_map['Puntos (PTS)']} PTS** (piso {floor_map['Puntos (PTS)']})  |  "
+        f"**{exp_map['Rebotes (REB)']} REB** (piso {floor_map['Rebotes (REB)']})  |  "
+        f"**{exp_map['Asistencias (AST)']} AST** (piso {floor_map['Asistencias (AST)']})  |  "
+        f"**{exp_map['Triples Anotados (3PM)']} Triples**  |  "
+        f"**{exp_map['Puntos + Rebotes + Asist. (PRA)']} PRA**"
+    ]
+
+    if not top_picks.empty:
+        picks_str = "  •  ".join(
+            [
+                f"**{r['Logro / Hito']}** (Prob: {r['Probabilidad (%)']}% | L10: {r['Hit Rate L10 (%)']}%)"
+                for _, r in top_picks.iterrows()
+            ]
+        )
+        summary_lines.append(f"**Logros con mayor respaldo estadístico:** {picks_str}")
+
+    st.success("\n\n".join(summary_lines))
+
+    sub_t1, sub_t2 = st.tabs(
+        ["📈 Proyecciones por Estadística (PTS, REB, AST, 3PM)", "🏆 Radar de Logros e Hitos (Dobles-Dobles y Escalones)"]
     )
 
-    fig.add_hline(
-        y=target_line,
-        line_dash="dash",
-        line_color="#FFD600",
-        line_width=2.5,
-        annotation_text=f"Línea: {target_line}",
-        annotation_position="top left",
+    with sub_t1:
+        st.caption(
+            "El **Piso Seguro (75%)** indica el valor mínimo que el jugador supera en aproximadamente 3 de cada 4 partidos "
+            "según su distribución estadística y forma reciente."
+        )
+        st.dataframe(df_expectations, use_container_width=True, hide_index=True)
+
+    with sub_t2:
+        filter_cat = st.selectbox(
+            "Filtrar logros por categoría",
+            ["Todos los Logros", "Puntos", "Rebotes", "Asistencias", "Triples", "Combinadas y Defensa", "Especiales (DD / TD)"],
+            index=0,
+        )
+
+        df_m_view = df_milestones.copy()
+        if filter_cat != "Todos los Logros":
+            df_m_view = df_m_view[df_m_view["Categoría"] == filter_cat]
+
+        st.dataframe(
+            df_m_view,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Probabilidad (%)": st.column_config.ProgressColumn(
+                    "Probabilidad (%)", min_value=0, max_value=100, format="%.1f%%"
+                ),
+                "Hit Rate L10 (%)": st.column_config.ProgressColumn(
+                    "Hit Rate L10 (%)", min_value=0, max_value=100, format="%.1f%%"
+                ),
+            },
+        )
+
+# =========================================================
+# PESTAÑA 3: CONTEXTO DEL PARTIDO, LESIONES ON/OFF Y MONTE CARLO
+# =========================================================
+with tab_context_mc:
+    # 3A. CONTEXTO DEL PARTIDO, RIVAL Y FATIGA B2B
+    st.markdown("### 🏟️ Contexto del Partido: Líneas Vegas, Ajuste por Rival y Fatiga (B2B)")
+
+    ctx_c1, ctx_c2 = st.columns([1.4, 2.1])
+
+    with ctx_c1:
+        # Selector de rival (preselecciona el rival de la cartelera si existe)
+        opp_options = [f"{t['abbr']} - {t['name']}" for t in teams_list if t["id"] != selected_team_id]
+        default_opp_idx = 0
+        if opponent_abbr:
+            for i, opt in enumerate(opp_options):
+                if opt.startswith(f"{opponent_abbr} -"):
+                    default_opp_idx = i
+                    break
+
+        chosen_opp_label = st.selectbox("Rival a evaluar (Ajuste Defensivo y H2H)", opp_options, index=default_opp_idx)
+        chosen_opp_abbr = chosen_opp_label.split(" - ")[0].strip()
+        opp_profile = def_profiles_global.get(chosen_opp_abbr, {})
+
+        # Cálculo de descanso para la fecha seleccionada
+        last_game_dt = pd.to_datetime(df_games.iloc[0]["Fecha"], errors="coerce")
+        target_dt = pd.to_datetime(selected_context_date)
+        if pd.notna(last_game_dt):
+            upcoming_rest_days = max(0, int((target_dt - last_game_dt).days) - 1)
+        else:
+            upcoming_rest_days = 1
+
+        if upcoming_rest_days == 0:
+            upcoming_rest_tag = "0d (Back-to-Back)"
+        elif upcoming_rest_days == 1:
+            upcoming_rest_tag = "1d (Normal)"
+        else:
+            upcoming_rest_tag = "2+d (Descansado)"
+
+        st.markdown(f"**Condición de descanso estimada:** `{upcoming_rest_tag}`")
+
+        # Alertas Vegas (Blowout / Ritmo Alto)
+        if active_game_context and opponent_abbr == chosen_opp_abbr:
+            ou_val = active_game_context.get("over_under")
+            sp_val = active_game_context.get("spread")
+            if ou_val and ou_val >= 232.0:
+                st.success(f"⚡ **Alerta de Ritmo Alto:** Total Vegas de **{ou_val} pts** favorece posesiones extra y volumen ofensivo.")
+            elif ou_val and ou_val <= 214.0:
+                st.warning(f"🛡️ **Partido Cerrado / Ritmo Lento:** Total Vegas bajo (**{ou_val} pts**).")
+
+            if sp_val is not None and abs(sp_val) >= 13.5:
+                st.error(
+                    f"🚨 **Alerta de Paliza (Blowout Risk):** Hándicap de **{sp_val:+.1f} pts**. "
+                    "Riesgo elevado de que los titulares descansen en el 4° cuarto."
+                )
+
+    with ctx_c2:
+        if opp_profile:
+            def_rank = opp_profile.get("def_rank", 15)
+            pace_rank = opp_profile.get("pace_rank", 15)
+            ppg_allowed = opp_profile.get("ppg_against", 114.0)
+            adj_factor = opp_profile.get("adj_factor", 1.0)
+
+            base_pts_proj = float(df_expectations.loc[df_expectations["Categoría"] == "Puntos (PTS)", "Proyección Esperada"].iloc[0])
+            base_pra_proj = float(df_expectations.loc[df_expectations["Categoría"] == "Puntos + Rebotes + Asist. (PRA)", "Proyección Esperada"].iloc[0])
+
+            adj_pts = round(base_pts_proj * adj_factor, 1)
+            adj_pra = round(base_pra_proj * adj_factor, 1)
+
+            rc1, rc2, rc3, rc4 = st.columns(4)
+            rc1.metric(f"Defensa {chosen_opp_abbr}", f"#{def_rank} NBA", f"{ppg_allowed} PTS/PJ perm.")
+            rc2.metric(f"Ritmo (Pace) {chosen_opp_abbr}", f"#{pace_rank} NBA", f"Factor: {adj_factor:.2f}x")
+            rc3.metric("PTS Ajustado Rival", f"{adj_pts}", f"{adj_pts - base_pts_proj:+.1f} vs base")
+            rc4.metric("PRA Ajustado Rival", f"{adj_pra}", f"{adj_pra - base_pra_proj:+.1f} vs base")
+
+        # Splits históricos por días de descanso y Head-to-Head vs Rival
+        st.markdown("**Rendimiento Histórico según Días de Descanso (Fatiga B2B):**")
+        rest_summary = (
+            df_games.groupby("Descanso", as_index=False)
+            .agg(
+                PJ=("PTS", "count"),
+                MIN=("MIN", "mean"),
+                PTS=("PTS", "mean"),
+                REB=("REB", "mean"),
+                AST=("AST", "mean"),
+                PRA=("PRA", "mean"),
+            )
+            .round(1)
+        )
+        st.dataframe(rest_summary, use_container_width=True, hide_index=True)
+
+        df_h2h = df_games[df_games["Oponente"] == chosen_opp_abbr]
+        if not df_h2h.empty:
+            st.markdown(f"**Historial Directo (Head-to-Head) vs. {chosen_opp_abbr} ({len(df_h2h)} partidos):**")
+            h2h_cols = ["Fecha", "Rival", "Resultado", "MIN", "PTS", "REB", "AST", "3PM", "PRA"]
+            st.dataframe(df_h2h[h2h_cols], use_container_width=True, hide_index=True)
+        else:
+            st.caption(f"Sin enfrentamientos previos registrados contra {chosen_opp_abbr} en {season_label}.")
+
+    st.divider()
+
+    # 3B. MONITOR DE LESIONES DEL EQUIPO Y SIMULADOR WITHOUT PLAYER X (ON/OFF SPLITS)
+    st.markdown("### 🚑 Parte Médico del Equipo y Simulador *Without Player X* (Usage Bump)")
+    st.caption(
+        "Selecciona un compañero de equipo para medir cómo cambian las estadísticas y la tasa de uso "
+        f"de **{player_obj['name']}** en los partidos donde ese compañero no jugó."
     )
 
-    fig.add_hline(
-        y=sim_results["mean_all"],
-        line_dash="dot",
-        line_color="#40C4FF",
-        line_width=2,
-        annotation_text=f"Prom. Temp: {sim_results['mean_all']}",
-        annotation_position="bottom right",
+    inj_col1, inj_col2 = st.columns([1.3, 2.2])
+
+    with inj_col1:
+        # Listar lesionados actuales del equipo
+        team_injuries = []
+        for mate in roster:
+            minj = lookup_player_injury(injuries_global, mate["id"], mate["name"])
+            if minj:
+                team_injuries.append(
+                    {
+                        "Jugador": mate["name"],
+                        "Pos": mate["position"],
+                        "Estado": minj["tag"],
+                        "Detalle": minj["detail"],
+                    }
+                )
+
+        if team_injuries:
+            st.markdown("**Reportados en Parte Médico del Equipo:**")
+            st.dataframe(pd.DataFrame(team_injuries), use_container_width=True, hide_index=True)
+        else:
+            st.info("Sin jugadores reportados en el parte médico oficial del equipo.")
+
+        teammates_list = [m for m in roster if m["id"] != player_obj["id"]]
+        if teammates_list:
+            # Priorizar en el selector a compañeros lesionados si existen
+            teammates_sorted = sorted(
+                teammates_list,
+                key=lambda m: (0 if lookup_player_injury(injuries_global, m["id"], m["name"]) else 1, m["name"]),
+            )
+            tm_labels = [
+                f"{m['name']} ({m['position']})"
+                + (
+                    f" — {lookup_player_injury(injuries_global, m['id'], m['name'])['tag']}"
+                    if lookup_player_injury(injuries_global, m["id"], m["name"])
+                    else ""
+                )
+                for m in teammates_sorted
+            ]
+            chosen_tm_label = st.selectbox("Simular ausencia de compañero:", tm_labels)
+            chosen_tm = teammates_sorted[tm_labels.index(chosen_tm_label)]
+        else:
+            chosen_tm = None
+
+    with inj_col2:
+        if chosen_tm:
+            df_tm_games = fetch_player_gamelog(chosen_tm["id"], selected_season)
+            tm_played_dates = set(df_tm_games["Fecha"].tolist()) if not df_tm_games.empty else set()
+
+            df_without = df_games[~df_games["Fecha"].isin(tm_played_dates)].copy()
+            df_with = df_games[df_games["Fecha"].isin(tm_played_dates)].copy()
+
+            if df_without.empty:
+                st.info(
+                    f"**{chosen_tm['name']}** estuvo presente en todos los partidos disputados por "
+                    f"**{player_obj['name']}** en {season_label} (0 juegos sin él)."
+                )
+            else:
+                st.success(
+                    f"📊 **Impacto en {player_obj['name']} SIN {chosen_tm['name']} ({len(df_without)} partidos) "
+                    f"vs. CON él ({len(df_with)} partidos):**"
+                )
+                on_off_rows = []
+                for m_col, m_name in [
+                    ("MIN", "Minutos"),
+                    ("PTS", "Puntos"),
+                    ("REB", "Rebotes"),
+                    ("AST", "Asistencias"),
+                    ("3PM", "Triples"),
+                    ("PRA", "PRA"),
+                    ("FGA", "Tiros Intentados (FGA)"),
+                    ("Uso_36m", "Índice Uso (36m)"),
+                ]:
+                    val_out = float(df_without[m_col].mean())
+                    val_in = float(df_with[m_col].mean()) if not df_with.empty else float(df_games[m_col].mean())
+                    diff_v = val_out - val_in
+                    on_off_rows.append(
+                        {
+                            "Métrica": m_name,
+                            f"SIN {chosen_tm['name']} ({len(df_without)} PJ)": round(val_out, 1),
+                            f"CON {chosen_tm['name']} ({len(df_with)} PJ)": round(val_in, 1),
+                            "Diferencia (Bump)": f"{diff_v:+.1f}",
+                        }
+                    )
+                st.dataframe(pd.DataFrame(on_off_rows), use_container_width=True, hide_index=True)
+
+    st.divider()
+
+    # 3C. PROYECCIÓN EN DOS ETAPAS (MINUTOS x PRODUCCIÓN/MIN) Y MONTE CARLO 10,000 ESCENARIOS
+    st.markdown("### 🎲 Simulador de Minutos (*What-If*) y Motor Monte Carlo (10,000 Escenarios)")
+    st.caption(
+        "Ajusta los minutos esperados del jugador (por rotación, lesión de un titular o riesgo de paliza) "
+        "para simular 10,000 partidos estocásticos."
     )
 
-    fig.update_layout(
-        title=f"Últimos {len(plot_df)} partidos — {selected_metric} vs. Línea {target_line}",
-        xaxis_title="Partido",
-        yaxis_title=selected_metric,
-        template="plotly_dark",
-        height=470,
-        margin=dict(l=20, r=20, t=50, b=20),
-        showlegend=False,
+    mc_c1, mc_c2 = st.columns([1.25, 2.25])
+
+    with mc_c1:
+        mc_metric = st.selectbox(
+            "Estadística a simular (Monte Carlo)",
+            ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "STOCKS"],
+            index=3,
+            key="mc_metric_sel",
+        )
+        avg_min_l10 = float(df_filtered["MIN"].head(10).mean())
+        default_mins = float(np.clip(round(avg_min_l10, 1), 10.0, 44.0))
+
+        proj_minutes = st.slider(
+            "Minutos esperados para el partido",
+            min_value=8.0,
+            max_value=44.0,
+            value=default_mins,
+            step=0.5,
+            key="mc_minutes_slider",
+        )
+
+        default_mc_line = round(float(df_filtered[mc_metric].mean()) * 2) / 2
+        mc_line = st.number_input(
+            f"Línea a evaluar ({mc_metric})",
+            min_value=0.0,
+            max_value=100.0,
+            value=max(0.5, default_mc_line - 0.5),
+            step=0.5,
+            key="mc_line_input",
+        )
+
+        mc_res = run_monte_carlo_minutes_sim(
+            df_filtered,
+            mc_metric,
+            mc_line,
+            projected_minutes=proj_minutes,
+            weight_recent=recent_weight,
+            n_sims=10000,
+        )
+
+        st.markdown(
+            f"**Tasa por minuto:** `{mc_res['rate_per_min']} {mc_metric}/min`  •  "
+            f"**Media 2 Etapas:** `{mc_res['two_stage_mean']}`"
+        )
+        m_p1, m_p2 = st.columns(2)
+        m_p1.metric(
+            f"MC OVER {mc_line}",
+            f"{mc_res['prob_over']}%",
+            f"Cuota justa: {mc_res['fair_odds_over']}",
+        )
+        m_p2.metric(
+            f"MC UNDER {mc_line}",
+            f"{mc_res['prob_under']}%",
+            f"Cuota justa: {mc_res['fair_odds_under']}",
+        )
+        st.info(
+            f"**Rango 80% de Confianza (P10 – P90):** `{mc_res['p10']}` a `{mc_res['p90']}` {mc_metric}  "
+            f"(Mediana simulada: `{mc_res['mc_median']}`)"
+        )
+
+    with mc_c2:
+        fig_mc = go.Figure()
+        fig_mc.add_trace(
+            go.Histogram(
+                x=mc_res["samples"],
+                nbinsx=35,
+                marker_color="#40C4FF",
+                opacity=0.82,
+                name="Simulaciones (10,000)",
+            )
+        )
+        fig_mc.add_vline(
+            x=mc_line,
+            line_dash="dash",
+            line_color="#FFD600",
+            line_width=2.5,
+            annotation_text=f"Línea: {mc_line} (Over: {mc_res['prob_over']}%)",
+            annotation_position="top right",
+        )
+        fig_mc.update_layout(
+            title=f"Distribución Monte Carlo (10,000 escenarios) — {mc_metric} con {proj_minutes} min",
+            xaxis_title=mc_metric,
+            yaxis_title="Frecuencia (Escenarios)",
+            template="plotly_dark",
+            height=410,
+            margin=dict(l=20, r=20, t=50, b=20),
+            showlegend=False,
+        )
+        st.plotly_chart(fig_mc, use_container_width=True)
+
+# =========================================================
+# PESTAÑA 4: CORRELACIONES DE EQUIPO (SAME GAME PARLAY)
+# =========================================================
+with tab_sgp_corr:
+    st.markdown("### 🔗 Matriz de Correlaciones del Equipo (Same Game Parlay / Combinadas)")
+    st.caption(
+        "Analiza cómo se mueven juntas las estadísticas de los principales jugadores de rotación "
+        "en los mismos partidos para construir combinadas con sinergia positiva."
     )
-    st.plotly_chart(fig, use_container_width=True)
 
-st.divider()
+    corr_metric = st.selectbox(
+        "Métrica para analizar correlaciones del equipo",
+        ["PRA", "PTS", "REB", "AST", "3PM"],
+        index=0,
+        key="sgp_corr_metric",
+    )
 
-# ---------------------------------------------------------
-# TABLA DETALLADA DE GAME LOG Y EXPORTACIÓN CSV
-# ---------------------------------------------------------
-st.markdown("### 📋 Registro Completo de Partidos (Game Log)")
+    roster_tuple = tuple((p["id"], p["name"]) for p in roster)
+    with st.spinner("Calculando matriz de correlación entre compañeros de rotación..."):
+        corr_matrix, df_corr_pairs = build_team_correlation_matrix(
+            selected_team_id, roster_tuple, selected_season, metric=corr_metric
+        )
 
-display_cols = [
-    "Fecha", "Rival", "Localía", "Resultado", "MIN",
-    "PTS", "REB", "AST", "PRA", "3PM", "3PA", "3P%",
-    "FGM", "FGA", "FG%", "STL", "BLK", "TOV"
-]
+    if corr_matrix.empty:
+        st.warning("No hay suficientes partidos compartidos entre los jugadores de rotación para calcular correlaciones.")
+    else:
+        sgp_c1, sgp_c2 = st.columns([1.3, 1.7])
 
-st.dataframe(df_filtered[display_cols], use_container_width=True, hide_index=True)
+        with sgp_c1:
+            fig_heat = go.Figure(
+                data=go.Heatmap(
+                    z=corr_matrix.values,
+                    x=list(corr_matrix.columns),
+                    y=list(corr_matrix.index),
+                    colorscale="RdBu_r",
+                    zmin=-1.0,
+                    zmax=1.0,
+                    text=corr_matrix.values,
+                    texttemplate="%{text:.2f}",
+                )
+            )
+            fig_heat.update_layout(
+                title=f"Mapa de Correlación ({corr_metric})",
+                template="plotly_dark",
+                height=420,
+                margin=dict(l=20, r=20, t=50, b=20),
+            )
+            st.plotly_chart(fig_heat, use_container_width=True)
 
-csv_bytes = df_filtered[display_cols].to_csv(index=False).encode("utf-8")
-st.download_button(
-    label="⬇️ Descargar estadísticas en CSV",
-    data=csv_bytes,
-    file_name=f"{player_obj['name'].replace(' ', '_')}_NBA_{selected_season}.csv",
-    mime="text/csv",
-)
+        with sgp_c2:
+            st.markdown("**Pares de Compañeros y Efecto Condicional:**")
+            st.dataframe(df_corr_pairs, use_container_width=True, hide_index=True)
+
+# =========================================================
+# PESTAÑA 5: ESCÁNER DE CUOTAS EV+ (NO-VIG) Y SIMULADOR MANUAL
+# =========================================================
+with tab_odds_ev:
+    st.markdown("### 💰 Escáner de Cuotas y Detección de Errores (Value Bets / EV+ & No-Vig)")
+    st.caption(
+        "Compara las cuotas de las casas de apuestas contra la probabilidad estadística del modelo y la probabilidad "
+        "real **No-Vig** (sin comisión de la casa)."
+    )
+
+    if not active_odds_key:
+        st.info(
+            "🔑 **Modo sin API Key activa:** Puedes ingresar cuotas manualmente en el **Simulador de Líneas** de abajo "
+            "para calcular el **EV%**, **No-Vig** y **Stake Kelly**, o configurar `ODDS_API_KEY` en los Secrets de Streamlit "
+            "para escanear automáticamente DraftKings, FanDuel, BetMGM y otras casas."
+        )
+    else:
+        col_opt1, col_opt2, col_opt3 = st.columns([1.5, 1.5, 2.0])
+        with col_opt1:
+            regions_sel = st.selectbox(
+                "Región de Casas de Apuestas",
+                ["us,eu", "us", "eu", "uk"],
+                index=0,
+                help="'us,eu' incluye casas americanas (DraftKings, FanDuel, BetMGM) y europeas.",
+            )
+        with col_opt2:
+            only_ev_plus = st.checkbox("Mostrar solo errores con valor (EV+ > 0%)", value=False)
+        with col_opt3:
+            st.write("")
+            scan_clicked = st.button("🔍 Escanear Cuotas y Buscar Errores (EV+)", type="primary")
+
+        if scan_clicked:
+            with st.spinner("Consultando líneas y cuotas de Player Props en tiempo real..."):
+                events_list, status_msg = fetch_odds_api_events(active_odds_key)
+                if not events_list:
+                    st.error(status_msg or "No se encontraron partidos activos en The Odds API.")
+                else:
+                    team_nick = _normalize_text(selected_team_obj.get("nickname", "")) if selected_team_obj else ""
+                    matched_event = None
+                    for ev in events_list:
+                        h_norm = _normalize_text(ev.get("home_team", ""))
+                        a_norm = _normalize_text(ev.get("away_team", ""))
+                        if team_nick and (team_nick in h_norm or team_nick in a_norm):
+                            matched_event = ev
+                            break
+
+                    if not matched_event:
+                        st.warning(
+                            f"El equipo **{selected_team_obj['name']}** no tiene un partido abierto con mercados "
+                            "de Player Props publicados en este momento (las casas suelen abrirlos horas antes del salto inicial)."
+                        )
+                    else:
+                        event_data, quota_msg = fetch_event_player_props(
+                            active_odds_key, matched_event["id"], regions=regions_sel
+                        )
+                        st.caption(
+                            f"Partido detectado: **{matched_event['away_team']} @ {matched_event['home_team']}**  •  {quota_msg}"
+                        )
+
+                        df_odds_scan = parse_and_scan_player_odds(
+                            event_data, player_obj["name"], df_filtered, weight_recent=recent_weight
+                        )
+
+                        if df_odds_scan.empty:
+                            st.warning(
+                                f"Aún no hay cuotas publicadas específicamente para **{player_obj['name']}** "
+                                "en este partido (puede estar marcado como cuestionable/lesionado o las líneas aún no abren)."
+                            )
+                        else:
+                            if only_ev_plus:
+                                df_odds_scan = df_odds_scan[df_odds_scan["EV (%)"] > 0.0].reset_index(drop=True)
+
+                            ev_count = int((df_odds_scan["EV (%)"] > 0.0).sum())
+                            if ev_count > 0:
+                                best_bet = df_odds_scan.iloc[0]
+                                st.success(
+                                    f"🚨 **Se detectaron {ev_count} cuotas con Valor Esperado Positivo (EV+)** para {player_obj['name']}. "
+                                    f"Mejor oportunidad: **{best_bet['Mercado']} — {best_bet['Selección']}** en **{best_bet['Casa']}** "
+                                    f"a cuota **{best_bet['Cuota Casa']}** (Cuota justa: {best_bet['Cuota Justa']} | "
+                                    f"**EV: +{best_bet['EV (%)']}%** | Edge Real: +{best_bet['Edge Real (%)']}%)."
+                                )
+                                if st.button("💾 Guardar Mejor Oportunidad EV+ en Bitácora", key="save_best_api_pick"):
+                                    append_pick_to_journal(
+                                        date_str=today_nba_date.strftime("%Y-%m-%d"),
+                                        player=player_obj["name"],
+                                        team=selected_team_obj.get("abbr", ""),
+                                        market=best_bet["Mercado"],
+                                        selection=best_bet["Selección"],
+                                        book=best_bet["Casa"],
+                                        odds_taken=best_bet["Cuota Casa"],
+                                        model_prob=best_bet["Prob. Modelo (%)"],
+                                        ev_pct=best_bet["EV (%)"],
+                                        stake_u=max(0.25, best_bet["Stake Kelly 1/4 (%)"]),
+                                    )
+                                    st.toast("Pick guardado en la Bitácora ROI / CLV.")
+                            else:
+                                st.info("No se detectaron cuotas con EV+ bajo los parámetros actuales.")
+
+                            st.dataframe(df_odds_scan, use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.markdown("### 🎯 Simulador Personalizado de Líneas (Over / Under) y Evaluador Manual No-Vig")
+
+    sim_col1, sim_col2 = st.columns([1.25, 2.25])
+
+    available_metrics = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "STOCKS", "STL", "BLK"]
+
+    with sim_col1:
+        selected_metric = st.selectbox("Estadística a evaluar", available_metrics, index=0)
+        default_line = round(float(df_filtered[selected_metric].mean()) * 2) / 2
+        target_line = st.number_input(
+            f"Línea objetivo ({selected_metric})",
+            min_value=0.0,
+            max_value=100.0,
+            value=max(0.5, default_line - 0.5),
+            step=0.5,
+        )
+
+        sim_results = calculate_prop_probabilities(
+            df_filtered, selected_metric, target_line, weight_recent=recent_weight
+        )
+
+        st.markdown(
+            f"**Modelo aplicado:** `{sim_results['model_used']}`  •  **Proyección:** `{sim_results['projected_mean']}`"
+        )
+
+        p_col1, p_col2 = st.columns(2)
+        p_col1.metric(
+            f"Prob. OVER {target_line}",
+            f"{sim_results['prob_over']}%",
+            f"Cuota justa: {sim_results['fair_odds_over']}",
+        )
+        p_col2.metric(
+            f"Prob. UNDER {target_line}",
+            f"{sim_results['prob_under']}%",
+            f"Cuota justa: {sim_results['fair_odds_under']}",
+        )
+
+        st.markdown("**Comprobar cuota de tu casa de apuestas (Análisis No-Vig):**")
+        odds_in1, odds_in2 = st.columns(2)
+        book_odds_over = odds_in1.number_input(
+            "Cuota OVER (Decimal)", min_value=1.01, max_value=50.0, value=1.87, step=0.02
+        )
+        book_odds_under = odds_in2.number_input(
+            "Cuota UNDER (Decimal)", min_value=1.01, max_value=50.0, value=1.87, step=0.02
+        )
+
+        ev_over = evaluate_bet_value(sim_results["prob_over"], book_odds_over)
+        ev_under = evaluate_bet_value(sim_results["prob_under"], book_odds_under)
+        nv_manual = compute_no_vig_pair(book_odds_over, book_odds_under)
+
+        st.caption(
+            f"Comisión (Vig) de la casa: **{nv_manual['vig_pct']}%**  •  "
+            f"Prob. No-Vig Mercado: Over **{nv_manual['novig_prob_over']}%** / Under **{nv_manual['novig_prob_under']}%**"
+        )
+
+        if ev_over["is_value"]:
+            st.success(
+                f"✅ **VALOR EN OVER {target_line}:** EV **+{ev_over['ev_pct']}%** | "
+                f"Edge **+{ev_over['edge_pct']}%** | Stake Kelly 1/4: **{ev_over['kelly_quarter_pct']}%**"
+            )
+            if st.button("💾 Registrar OVER en Bitácora", key="save_manual_over"):
+                append_pick_to_journal(
+                    date_str=today_nba_date.strftime("%Y-%m-%d"),
+                    player=player_obj["name"],
+                    team=selected_team_obj.get("abbr", ""),
+                    market=selected_metric,
+                    selection=f"Over {target_line}",
+                    book="Manual",
+                    odds_taken=book_odds_over,
+                    model_prob=sim_results["prob_over"],
+                    ev_pct=ev_over["ev_pct"],
+                    stake_u=max(0.25, ev_over["kelly_quarter_pct"]),
+                )
+                st.toast("Pick OVER registrado en Bitácora.")
+        elif ev_under["is_value"]:
+            st.success(
+                f"✅ **VALOR EN UNDER {target_line}:** EV **+{ev_under['ev_pct']}%** | "
+                f"Edge **+{ev_under['edge_pct']}%** | Stake Kelly 1/4: **{ev_under['kelly_quarter_pct']}%**"
+            )
+            if st.button("💾 Registrar UNDER en Bitácora", key="save_manual_under"):
+                append_pick_to_journal(
+                    date_str=today_nba_date.strftime("%Y-%m-%d"),
+                    player=player_obj["name"],
+                    team=selected_team_obj.get("abbr", ""),
+                    market=selected_metric,
+                    selection=f"Under {target_line}",
+                    book="Manual",
+                    odds_taken=book_odds_under,
+                    model_prob=sim_results["prob_under"],
+                    ev_pct=ev_under["ev_pct"],
+                    stake_u=max(0.25, ev_under["kelly_quarter_pct"]),
+                )
+                st.toast("Pick UNDER registrado en Bitácora.")
+        else:
+            st.caption(
+                f"Sin valor matemático (EV Over: {ev_over['ev_pct']}% | EV Under: {ev_under['ev_pct']}%)."
+            )
+
+        st.info(
+            f"**Hit Rate Histórico (Superó {target_line}):**\n"
+            f"- Temporada: **{sim_results['hit_rate_all']}%** ({int((df_filtered[selected_metric] > target_line).sum())}/{len(df_filtered)})\n"
+            f"- Últimos 10: **{sim_results['hit_rate_l10']}%**\n"
+            f"- Últimos 5: **{sim_results['hit_rate_l5']}%**"
+        )
+
+    with sim_col2:
+        plot_df = df_filtered.head(sample_window).iloc[::-1].copy()
+        plot_df["Etiqueta"] = plot_df["Fecha"].str[5:] + " " + plot_df["Rival"]
+
+        bar_colors = [
+            "#00C853" if val > target_line else "#FF5252"
+            for val in plot_df[selected_metric]
+        ]
+
+        fig = go.Figure()
+        fig.add_trace(
+            go.Bar(
+                x=plot_df["Etiqueta"],
+                y=plot_df[selected_metric],
+                marker_color=bar_colors,
+                text=plot_df[selected_metric],
+                textposition="outside",
+                name=selected_metric,
+            )
+        )
+
+        fig.add_hline(
+            y=target_line,
+            line_dash="dash",
+            line_color="#FFD600",
+            line_width=2.5,
+            annotation_text=f"Línea: {target_line}",
+            annotation_position="top left",
+        )
+
+        fig.add_hline(
+            y=sim_results["mean_all"],
+            line_dash="dot",
+            line_color="#40C4FF",
+            line_width=2,
+            annotation_text=f"Prom. Temp: {sim_results['mean_all']}",
+            annotation_position="bottom right",
+        )
+
+        fig.update_layout(
+            title=f"Últimos {len(plot_df)} partidos — {selected_metric} vs. Línea {target_line}",
+            xaxis_title="Partido",
+            yaxis_title=selected_metric,
+            template="plotly_dark",
+            height=470,
+            margin=dict(l=20, r=20, t=50, b=20),
+            showlegend=False,
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+# =========================================================
+# PESTAÑA 6: BITÁCORA DE RENDIMIENTO (ROI / CLV)
+# =========================================================
+with tab_journal:
+    st.markdown("### 📒 Bitácora de Picks EV+ y Auditoría de Rendimiento (ROI & CLV)")
+    st.caption(
+        "Registra tus selecciones con valor positivo, actualiza su estado (`Ganada`, `Perdida`, `Nula`) "
+        "y registra la cuota de cierre para medir tu **Closing Line Value (CLV%)** y **ROI**."
+    )
+
+    j_up_col, j_dl_col = st.columns([2, 1])
+    with j_up_col:
+        uploaded_journal = st.file_uploader(
+            "Restaurar bitácora previa desde archivo CSV",
+            type=["csv"],
+            key="upload_journal_csv",
+        )
+        if uploaded_journal is not None:
+            try:
+                loaded_df = pd.read_csv(uploaded_journal)
+                if set(JOURNAL_COLUMNS).issubset(set(loaded_df.columns)):
+                    st.session_state["bet_journal"] = loaded_df[JOURNAL_COLUMNS].copy()
+                    st.success("Bitácora restaurada correctamente.")
+                else:
+                    st.error("El archivo CSV no contiene las columnas requeridas de la bitácora.")
+            except Exception as exc:
+                st.error(f"Error al leer el archivo CSV: {exc}")
+
+    df_j = st.session_state["bet_journal"].copy()
+
+    if df_j.empty:
+        st.info(
+            "Aún no tienes picks registrados en esta sesión. Puedes guardar picks directamente desde la pestaña "
+            "**💰 Cuotas EV+ (No-Vig) y Simulador** o restaurar un CSV arriba."
+        )
+    else:
+        edited_j = st.data_editor(
+            df_j,
+            use_container_width=True,
+            hide_index=True,
+            num_rows="dynamic",
+            column_config={
+                "Estado": st.column_config.SelectboxColumn(
+                    "Estado",
+                    options=["Pendiente", "Ganada", "Perdida", "Nula"],
+                    required=True,
+                ),
+                "Cuota Tomada": st.column_config.NumberColumn("Cuota Tomada", format="%.2f"),
+                "Cuota Cierre": st.column_config.NumberColumn("Cuota Cierre", format="%.2f"),
+                "Stake (u)": st.column_config.NumberColumn("Stake (u)", format="%.2f"),
+            },
+            key="journal_data_editor",
+        )
+        st.session_state["bet_journal"] = edited_j.copy()
+
+        # Cálculo automático de CLV% y Beneficio Neto en unidades
+        calc_df = edited_j.copy()
+        calc_df["CLV (%)"] = np.where(
+            calc_df["Cuota Cierre"] > 1.0,
+            ((calc_df["Cuota Tomada"] / calc_df["Cuota Cierre"]) - 1.0) * 100.0,
+            0.0,
+        ).round(2)
+
+        def _compute_profit(row) -> float:
+            st_val = str(row["Estado"])
+            stake = float(row["Stake (u)"])
+            odds = float(row["Cuota Tomada"])
+            if st_val == "Ganada":
+                return round(stake * (odds - 1.0), 2)
+            if st_val == "Perdida":
+                return round(-stake, 2)
+            return 0.0
+
+        calc_df["Beneficio (u)"] = calc_df.apply(_compute_profit, axis=1)
+
+        settled = calc_df[calc_df["Estado"].isin(["Ganada", "Perdida"])]
+        total_staked = float(settled["Stake (u)"].sum())
+        net_profit = float(settled["Beneficio (u)"].sum())
+        roi_pct = (net_profit / total_staked * 100.0) if total_staked > 0 else 0.0
+        win_rate = (float((settled["Estado"] == "Ganada").mean() * 100.0)) if not settled.empty else 0.0
+        avg_clv = float(calc_df["CLV (%)"].mean()) if not calc_df.empty else 0.0
+
+        jk1, jk2, jk3, jk4, jk5 = st.columns(5)
+        jk1.metric("Picks Totales", f"{len(calc_df)}")
+        jk2.metric("Win Rate (Resueltos)", f"{win_rate:.1f}%")
+        jk3.metric("Beneficio Neto", f"{net_profit:+.2f} u")
+        jk4.metric("ROI / Yield", f"{roi_pct:+.1f}%")
+        jk5.metric("CLV Promedio", f"{avg_clv:+.2f}%")
+
+        if not settled.empty:
+            equity_df = settled.iloc[::-1].copy()
+            equity_df["Acumulado (u)"] = equity_df["Beneficio (u)"].cumsum()
+            fig_eq = go.Figure()
+            fig_eq.add_trace(
+                go.Scatter(
+                    x=list(range(1, len(equity_df) + 1)),
+                    y=equity_df["Acumulado (u)"],
+                    mode="lines+markers",
+                    line=dict(color="#00E676", width=2.5),
+                    name="Beneficio Acumulado (u)",
+                )
+            )
+            fig_eq.update_layout(
+                title="Curva de Rendimiento Acumulado (Unidades)",
+                xaxis_title="Número de Pick Resuelto",
+                yaxis_title="Unidades (u)",
+                template="plotly_dark",
+                height=320,
+                margin=dict(l=20, r=20, t=45, b=20),
+            )
+            st.plotly_chart(fig_eq, use_container_width=True)
+
+        with j_dl_col:
+            st.write("")
+            j_csv = edited_j.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label="⬇️ Respaldar Bitácora en CSV",
+                data=j_csv,
+                file_name=f"NBA_Bitacora_EV_{today_nba_date.strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                key="download_journal_csv",
+            )
+
+# =========================================================
+# PESTAÑA 7: GAME LOG COMPLETO Y EXPORTACIÓN CSV
+# =========================================================
+with tab_gamelog:
+    st.markdown("### 📋 Registro Completo de Partidos (Game Log)")
+
+    display_cols = [
+        "Fecha", "Rival", "Localía", "Descanso", "Resultado", "MIN",
+        "PTS", "REB", "AST", "PRA", "3PM", "3PA", "3P%",
+        "FGM", "FGA", "FG%", "STL", "BLK", "TOV", "Uso_36m"
+    ]
+
+    st.dataframe(df_filtered[display_cols], use_container_width=True, hide_index=True)
+
+    csv_bytes = df_filtered[display_cols].to_csv(index=False).encode("utf-8")
+    st.download_button(
+        label="⬇️ Descargar estadísticas en CSV",
+        data=csv_bytes,
+        file_name=f"{player_obj['name'].replace(' ', '_')}_NBA_{selected_season}.csv",
+        mime="text/csv",
+    )
