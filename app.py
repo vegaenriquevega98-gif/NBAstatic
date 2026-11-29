@@ -137,15 +137,18 @@ def compute_no_vig_pair(odds_over: float, odds_under: float) -> dict:
 
 def evaluate_bet_value(model_prob_pct: float, decimal_odds: float) -> dict:
     """
-    Calcula Probabilidad Implícita, Edge, Valor Esperado (EV%) y Stake Quarter-Kelly.
+    Calcula Probabilidad Implícita, Edge, Valor Esperado (EV%), Índice de Calidad EV
+    (penalizando longshots de baja probabilidad y alta varianza) y Stake Kelly ajustado.
     """
     if decimal_odds <= 1.0 or model_prob_pct <= 0.0:
         return {
             "implied_prob": 0.0,
             "edge_pct": 0.0,
             "ev_pct": -100.0,
+            "ev_quality_score": -100.0,
             "kelly_quarter_pct": 0.0,
             "is_value": False,
+            "is_realistic_value": False,
         }
 
     p = model_prob_pct / 100.0
@@ -156,15 +159,25 @@ def evaluate_bet_value(model_prob_pct: float, decimal_odds: float) -> dict:
     edge_pct = model_prob_pct - implied_prob
     ev_pct = ((p * decimal_odds) - 1.0) * 100.0
 
+    # Calidad EV: pondera el EV% por la probabilidad real de ocurrencia para priorizar
+    # selecciones con probabilidad sólida frente a longshots extremos de alta varianza
+    ev_quality_score = ev_pct * (p ** 0.5) if ev_pct > 0.0 else ev_pct
+
+    is_value = ev_pct > 0.0
+    is_realistic_value = is_value and (model_prob_pct >= 45.0)
+
     kelly_full = max(0.0, ((b * p) - q) / b)
-    kelly_quarter_pct = round(kelly_full * 0.25 * 100.0, 2)
+    kelly_fraction = 0.25 if is_realistic_value else 0.125
+    kelly_quarter_pct = round(kelly_full * kelly_fraction * 100.0, 2)
 
     return {
         "implied_prob": round(implied_prob, 1),
         "edge_pct": round(edge_pct, 1),
         "ev_pct": round(ev_pct, 1),
+        "ev_quality_score": round(ev_quality_score, 2),
         "kelly_quarter_pct": kelly_quarter_pct,
-        "is_value": ev_pct > 0.0,
+        "is_value": is_value,
+        "is_realistic_value": is_realistic_value,
     }
 
 
@@ -594,7 +607,6 @@ def fetch_team_next_game(team_id: str, season: int) -> dict | None:
     upcoming_candidates.sort(key=lambda x: x["sort_ts"])
     next_g = upcoming_candidates[0]
 
-    # Enriquecer con líneas Vegas desde el scoreboard de esa fecha
     sb_games = fetch_scoreboard_by_date(next_g["date_yyyymmdd"])
     for sbg in sb_games:
         if sbg["event_id"] == next_g["event_id"] or (
@@ -753,7 +765,7 @@ def _fetch_gamelog_raw(athlete_id: str, season: int) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=900)
-def fetch_player_gamelog(athlete_id: str, season: int, _schema_v: int = 3) -> pd.DataFrame:
+def fetch_player_gamelog(athlete_id: str, season: int, _schema_v: int = 4) -> pd.DataFrame:
     """Descarga y normaliza el registro juego por juego (Game Log) del jugador."""
     return ensure_derived_gamelog_columns(_fetch_gamelog_raw(athlete_id, season))
 
@@ -853,7 +865,6 @@ def compute_next_game_contextual_projection(
     loc_label = "Local" if is_home else "Visitante"
     factor_notes: list[str] = []
 
-    # 1. Factor de Localía (mezcla conservadora 25% con el split histórico en esa condición)
     loc_mult: dict[str, float] = {m: 1.0 for m in metrics_list}
     df_loc = df_full[df_full["Localía"] == loc_label]
     if len(df_loc) >= 3:
@@ -864,7 +875,6 @@ def compute_next_game_contextual_projection(
         pra_loc_pct = (loc_mult["PRA"] - 1.0) * 100.0
         factor_notes.append(f"📍 **Localía ({loc_label}):** {pra_loc_pct:+.1f}% PRA según split histórico ({len(df_loc)} PJ)")
 
-    # 2. Factor Defensa y Ritmo (Pace) del Rival
     opp_prof = def_profiles_global.get(opp_abbr, {})
     opp_raw_factor = float(opp_prof.get("adj_factor", 1.0)) if opp_prof else 1.0
     opp_mult: dict[str, float] = {}
@@ -882,7 +892,6 @@ def compute_next_game_contextual_projection(
             f"{(opp_raw_factor - 1.0) * 100.0:+.1f}% en anotación/ritmo"
         )
 
-    # 3. Factor de Descanso / Back-to-Back
     last_dt = pd.to_datetime(df_full.iloc[0]["Fecha"], errors="coerce")
     next_dt = pd.to_datetime(next_game_ctx.get("date_str"), errors="coerce")
     if pd.notna(last_dt) and pd.notna(next_dt):
@@ -903,7 +912,6 @@ def compute_next_game_contextual_projection(
         rest_f = 1.015
         factor_notes.append("🔋 **Piernas Frescas (2+d descanso):** +1.5% recuperación")
 
-    # 4. Factor de Compañeros Confirmados OUT (Usage Bump automático)
     usage_mult: dict[str, float] = {m: 1.0 for m in metrics_list}
     out_mates = []
     for mate in roster:
@@ -947,7 +955,6 @@ def compute_next_game_contextual_projection(
                     f"🚑 **Baja de {mate['name']} (OUT, {tm_mins:.0f}m):** +3.0% redistribución teórica de uso"
                 )
 
-    # 5. Factor Vegas (Total O/U y Riesgo de Paliza / Blowout)
     vegas_mult: dict[str, float] = {m: 1.0 for m in metrics_list}
     ou_val = next_game_ctx.get("over_under")
     sp_val = next_game_ctx.get("spread")
@@ -964,7 +971,6 @@ def compute_next_game_contextual_projection(
             vegas_mult[m] *= 0.97
         factor_notes.append(f"🚨 **Riesgo de Paliza (Spread {sp_val:+.1f}):** -3.0% cautela por posible descanso en 4° cuarto")
 
-    # Combinar multiplicadores y acotar de forma segura
     total_multipliers: dict[str, float] = {}
     adj_means: dict[str, float] = {}
     for m in metrics_list:
@@ -1093,7 +1099,6 @@ def build_daily_pra_board(
             ast_avg = round(float(df_gl["AST"].mean()), 1)
             tpm_avg = round(float(df_gl["3PM"].mean()), 1)
 
-            # Verificar fatiga B2B respecto a la fecha del tablero
             last_g_dt = pd.to_datetime(df_gl.iloc[0]["Fecha"], errors="coerce")
             if pd.notna(last_g_dt) and pd.notna(target_dt):
                 r_days = int((target_dt - last_g_dt).days) - 1
@@ -1227,7 +1232,8 @@ def parse_and_scan_player_odds(
 ) -> pd.DataFrame:
     """
     Cruza todas las cuotas extraídas de las casas de apuestas para el jugador
-    contra las probabilidades del modelo estadístico ajustado al próximo partido.
+    contra las probabilidades del modelo estadístico ajustado al próximo partido,
+    distinguiendo entre oportunidades sólidas (EV+ realista) y longshots de alta varianza.
     """
     target_norm = _normalize_text(player_name)
     bookmakers = event_odds_json.get("bookmakers", [])
@@ -1289,10 +1295,13 @@ def parse_and_scan_player_odds(
                         vig_str = "N/D"
                         edge_novig = val_metrics["edge_pct"]
 
-                    if val_metrics["ev_pct"] >= 8.0 and val_metrics["edge_pct"] >= 4.0:
-                        signal = "🔥 ERROR CLARO (EV+ Alto)"
+                    # Clasificación consciente de la varianza y probabilidad real de ocurrencia
+                    if val_metrics["ev_pct"] >= 6.0 and edge_novig >= 3.5 and model_prob >= 50.0:
+                        signal = "🔥 ERROR CLARO (Prob. Alta + EV+)"
+                    elif val_metrics["ev_pct"] > 0.0 and model_prob >= 45.0:
+                        signal = "✅ VALOR SÓLIDO (EV+ Realista)"
                     elif val_metrics["ev_pct"] > 0.0:
-                        signal = "✅ VALOR POSITIVO (EV+)"
+                        signal = "⚠️ LONGSHOT EV+ (Alta Varianza)"
                     else:
                         signal = "⚪ Sin Valor (EV-)"
 
@@ -1310,9 +1319,10 @@ def parse_and_scan_player_odds(
                             "Vig Casa": vig_str,
                             "Edge Real (%)": edge_novig,
                             "EV (%)": val_metrics["ev_pct"],
+                            "Calidad EV": val_metrics["ev_quality_score"],
                             "Hit Rate Temp (%)": hr_all,
                             "Hit Rate L10 (%)": hr_l10,
-                            "Stake Kelly 1/4 (%)": val_metrics["kelly_quarter_pct"],
+                            "Stake Kelly (%)": val_metrics["kelly_quarter_pct"],
                         }
                     )
 
@@ -1320,7 +1330,7 @@ def parse_and_scan_player_odds(
         return pd.DataFrame()
 
     df_res = pd.DataFrame(rows)
-    df_res = df_res.sort_values(by=["EV (%)", "Edge Real (%)"], ascending=False).reset_index(drop=True)
+    df_res = df_res.sort_values(by=["Calidad EV", "EV (%)", "Edge Real (%)"], ascending=False).reset_index(drop=True)
     return df_res
 
 
@@ -1877,7 +1887,6 @@ with st.sidebar:
         selected_team_obj = next(t for t in teams_list if t["name"] == chosen_team_name)
         selected_team_id = selected_team_obj["id"]
 
-        # Localizar automáticamente el próximo partido real en el calendario del equipo
         auto_next = fetch_team_next_game(selected_team_id, selected_season)
         if auto_next:
             active_game_context = auto_next
@@ -1932,7 +1941,7 @@ with st.sidebar:
 # ---------------------------------------------------------
 with st.spinner(f"Cargando perfil cuantitativo y contexto del próximo partido de {player_obj['name']}..."):
     df_games = ensure_derived_gamelog_columns(
-        fetch_player_gamelog(player_obj["id"], selected_season, _schema_v=3)
+        fetch_player_gamelog(player_obj["id"], selected_season, _schema_v=4)
     )
 
 if df_games.empty:
@@ -1954,7 +1963,6 @@ if df_filtered.empty:
 df_filtered = ensure_derived_gamelog_columns(df_filtered)
 player_injury = lookup_player_injury(injuries_global, player_obj["id"], player_obj["name"])
 
-# Ejecutar ajuste automático contextual para el próximo partido real
 next_game_proj_ctx = compute_next_game_contextual_projection(
     df_full=df_games,
     player_id=player_obj["id"],
@@ -2462,7 +2470,7 @@ with tab_context_mc:
                 f"{m['name']} ({m['position']})"
                 + (
                     f" — {lookup_player_injury(injuries_global, m['id'], m['name'])['tag']}"
-                    if lookup_player_injury(injuries_global, m["id"], m["name"])
+                    if lookup_player_injury(injuries_global, m['id'], m['name'])
                     else ""
                 )
                 for m in teammates_sorted
@@ -2475,7 +2483,7 @@ with tab_context_mc:
     with inj_col2:
         if chosen_tm:
             df_tm_games = ensure_derived_gamelog_columns(
-                fetch_player_gamelog(chosen_tm["id"], selected_season, _schema_v=3)
+                fetch_player_gamelog(chosen_tm["id"], selected_season, _schema_v=4)
             )
             tm_played_dates = set(df_tm_games["Fecha"].tolist()) if not df_tm_games.empty else set()
 
@@ -2554,7 +2562,6 @@ with tab_context_mc:
             key="mc_line_input",
         )
 
-        # Ajustar tasa por minuto según rival/ritmo/descanso
         base_min_mult = next_game_proj_ctx["multipliers"].get("MIN", 1.0)
         metric_mult = next_game_proj_ctx["multipliers"].get(mc_metric, 1.0)
         rate_ctx_mult = metric_mult / base_min_mult if base_min_mult > 0 else 1.0
@@ -2678,8 +2685,8 @@ with tab_sgp_corr:
 with tab_odds_ev:
     st.markdown("### 💰 Escáner de Cuotas y Detección de Errores (Value Bets / EV+ & No-Vig)")
     st.caption(
-        "Compara las cuotas de las casas de apuestas contra la probabilidad del modelo ajustado al próximo partido "
-        "y la probabilidad real **No-Vig** (sin comisión de la casa)."
+        "Compara las cuotas de las casas de apuestas contra la probabilidad del modelo ajustado al próximo partido, "
+        "filtrando cuotas irreales de baja probabilidad (*longshots*) mediante **Calidad EV**."
     )
 
     use_next_game_adj_odds = st.checkbox(
@@ -2693,6 +2700,33 @@ with tab_odds_ev:
         else None
     )
 
+    # Controles de realismo / control de varianza
+    filt_c1, filt_c2, filt_c3 = st.columns([1.4, 1.4, 1.6])
+    with filt_c1:
+        min_prob_filter = st.slider(
+            "Probabilidad mínima del modelo (%)",
+            min_value=10,
+            max_value=75,
+            value=45,
+            step=5,
+            help="Evita cuotas altas de baja probabilidad (longshots) que rara vez se cumplen.",
+        )
+    with filt_c2:
+        max_odds_filter = st.number_input(
+            "Cuota máxima permitida (Decimal)",
+            min_value=1.20,
+            max_value=25.0,
+            value=2.60,
+            step=0.10,
+            help="Descarta cuotas extremadamente altas que las casas pagan por su baja probabilidad real.",
+        )
+    with filt_c3:
+        only_ev_plus = st.checkbox(
+            "Mostrar solo oportunidades con valor (EV+ > 0%)",
+            value=False,
+            key="only_ev_plus_chk",
+        )
+
     if not active_odds_key:
         st.info(
             "🔑 **Modo sin API Key activa:** Puedes ingresar cuotas manualmente en el **Simulador de Líneas** de abajo "
@@ -2700,7 +2734,7 @@ with tab_odds_ev:
             "para escanear automáticamente DraftKings, FanDuel, BetMGM y otras casas."
         )
     else:
-        col_opt1, col_opt2, col_opt3 = st.columns([1.5, 1.5, 2.0])
+        col_opt1, col_opt2 = st.columns([1.5, 2.5])
         with col_opt1:
             regions_sel = st.selectbox(
                 "Región de Casas de Apuestas",
@@ -2709,8 +2743,6 @@ with tab_odds_ev:
                 help="'us,eu' incluye casas americanas (DraftKings, FanDuel, BetMGM) y europeas.",
             )
         with col_opt2:
-            only_ev_plus = st.checkbox("Mostrar solo errores con valor (EV+ > 0%)", value=False)
-        with col_opt3:
             st.write("")
             scan_clicked = st.button("🔍 Escanear Cuotas y Buscar Errores (EV+)", type="primary")
 
@@ -2756,36 +2788,49 @@ with tab_odds_ev:
                                 "en este partido (puede estar marcado como cuestionable/lesionado o las líneas aún no abren)."
                             )
                         else:
+                            # Aplicar filtros de probabilidad mínima y cuota máxima para descartar trampas de cuota alta
+                            df_odds_scan = df_odds_scan[
+                                (df_odds_scan["Prob. Modelo (%)"] >= float(min_prob_filter))
+                                & (df_odds_scan["Cuota Casa"] <= float(max_odds_filter))
+                            ].reset_index(drop=True)
+
                             if only_ev_plus:
                                 df_odds_scan = df_odds_scan[df_odds_scan["EV (%)"] > 0.0].reset_index(drop=True)
 
-                            ev_count = int((df_odds_scan["EV (%)"] > 0.0).sum())
-                            if ev_count > 0:
-                                best_bet = df_odds_scan.iloc[0]
-                                st.success(
-                                    f"🚨 **Se detectaron {ev_count} cuotas con Valor Esperado Positivo (EV+)** para {player_obj['name']}. "
-                                    f"Mejor oportunidad: **{best_bet['Mercado']} — {best_bet['Selección']}** en **{best_bet['Casa']}** "
-                                    f"a cuota **{best_bet['Cuota Casa']}** (Cuota justa: {best_bet['Cuota Justa']} | "
-                                    f"**EV: +{best_bet['EV (%)']}%** | Edge Real: +{best_bet['Edge Real (%)']}%)."
+                            if df_odds_scan.empty:
+                                st.info(
+                                    f"No hay cuotas que cumplan con Probabilidad >= {min_prob_filter}% y Cuota <= {max_odds_filter}. "
+                                    "Ajusta los filtros de arriba si deseas inspeccionar cuotas más altas."
                                 )
-                                if st.button("💾 Guardar Mejor Oportunidad EV+ en Bitácora", key="save_best_api_pick"):
-                                    append_pick_to_journal(
-                                        date_str=today_nba_date.strftime("%Y-%m-%d"),
-                                        player=player_obj["name"],
-                                        team=selected_team_obj.get("abbr", ""),
-                                        market=best_bet["Mercado"],
-                                        selection=best_bet["Selección"],
-                                        book=best_bet["Casa"],
-                                        odds_taken=best_bet["Cuota Casa"],
-                                        model_prob=best_bet["Prob. Modelo (%)"],
-                                        ev_pct=best_bet["EV (%)"],
-                                        stake_u=max(0.25, best_bet["Stake Kelly 1/4 (%)"]),
-                                    )
-                                    st.toast("Pick guardado en la Bitácora ROI / CLV.")
                             else:
-                                st.info("No se detectaron cuotas con EV+ bajo los parámetros actuales.")
+                                ev_count = int((df_odds_scan["EV (%)"] > 0.0).sum())
+                                if ev_count > 0:
+                                    best_bet = df_odds_scan.iloc[0]
+                                    st.success(
+                                        f"🚨 **Se detectaron {ev_count} cuotas EV+ realistas** para {player_obj['name']} "
+                                        f"(Prob >= {min_prob_filter}% y Cuota <= {max_odds_filter}). "
+                                        f"Mejor oportunidad: **{best_bet['Mercado']} — {best_bet['Selección']}** en **{best_bet['Casa']}** "
+                                        f"a cuota **{best_bet['Cuota Casa']}** (Prob. Modelo: **{best_bet['Prob. Modelo (%)']}%** | "
+                                        f"**EV: +{best_bet['EV (%)']}%** | Edge Real: +{best_bet['Edge Real (%)']}%)."
+                                    )
+                                    if st.button("💾 Guardar Mejor Oportunidad EV+ en Bitácora", key="save_best_api_pick"):
+                                        append_pick_to_journal(
+                                            date_str=today_nba_date.strftime("%Y-%m-%d"),
+                                            player=player_obj["name"],
+                                            team=selected_team_obj.get("abbr", ""),
+                                            market=best_bet["Mercado"],
+                                            selection=best_bet["Selección"],
+                                            book=best_bet["Casa"],
+                                            odds_taken=best_bet["Cuota Casa"],
+                                            model_prob=best_bet["Prob. Modelo (%)"],
+                                            ev_pct=best_bet["EV (%)"],
+                                            stake_u=max(0.25, best_bet["Stake Kelly (%)"]),
+                                        )
+                                        st.toast("Pick guardado en la Bitácora ROI / CLV.")
+                                else:
+                                    st.info("No se detectaron cuotas con EV+ bajo los filtros actuales.")
 
-                            st.dataframe(df_odds_scan, use_container_width=True, hide_index=True)
+                                st.dataframe(df_odds_scan, use_container_width=True, hide_index=True)
 
     st.divider()
     st.markdown("### 🎯 Simulador Personalizado de Líneas (Over / Under) y Evaluador Manual No-Vig")
@@ -2831,7 +2876,7 @@ with tab_odds_ev:
             f"Cuota justa: {sim_results['fair_odds_under']}",
         )
 
-        st.markdown("**Comprobar cuota de tu casa de apuestas (Análisis No-Vig):**")
+        st.markdown("**Comprobar cuota de tu casa de apuestas (Análisis No-Vig y Riesgo):**")
         odds_in1, odds_in2 = st.columns(2)
         book_odds_over = odds_in1.number_input(
             "Cuota OVER (Decimal)", min_value=1.01, max_value=50.0, value=1.87, step=0.02
@@ -2850,10 +2895,18 @@ with tab_odds_ev:
         )
 
         if ev_over["is_value"]:
-            st.success(
-                f"✅ **VALOR EN OVER {target_line}:** EV **+{ev_over['ev_pct']}%** | "
-                f"Edge **+{ev_over['edge_pct']}%** | Stake Kelly 1/4: **{ev_over['kelly_quarter_pct']}%**"
-            )
+            if ev_over["is_realistic_value"] and book_odds_over <= max_odds_filter:
+                st.success(
+                    f"✅ **VALOR SÓLIDO EN OVER {target_line}:** Prob. **{sim_results['prob_over']}%** | "
+                    f"EV **+{ev_over['ev_pct']}%** | Edge **+{ev_over['edge_pct']}%** | "
+                    f"Stake Kelly 1/4: **{ev_over['kelly_quarter_pct']}%**"
+                )
+            else:
+                st.warning(
+                    f"⚠️ **LONGSHOT EV+ EN OVER {target_line} (Alta Varianza):** La cuota **{book_odds_over}** paga bien "
+                    f"(EV **+{ev_over['ev_pct']}%**), pero la probabilidad real es baja (**{sim_results['prob_over']}%**). "
+                    f"Stake reducido Kelly 1/8: **{ev_over['kelly_quarter_pct']}%**"
+                )
             if st.button("💾 Registrar OVER en Bitácora", key="save_manual_over"):
                 append_pick_to_journal(
                     date_str=today_nba_date.strftime("%Y-%m-%d"),
@@ -2869,10 +2922,18 @@ with tab_odds_ev:
                 )
                 st.toast("Pick OVER registrado en Bitácora.")
         elif ev_under["is_value"]:
-            st.success(
-                f"✅ **VALOR EN UNDER {target_line}:** EV **+{ev_under['ev_pct']}%** | "
-                f"Edge **+{ev_under['edge_pct']}%** | Stake Kelly 1/4: **{ev_under['kelly_quarter_pct']}%**"
-            )
+            if ev_under["is_realistic_value"] and book_odds_under <= max_odds_filter:
+                st.success(
+                    f"✅ **VALOR SÓLIDO EN UNDER {target_line}:** Prob. **{sim_results['prob_under']}%** | "
+                    f"EV **+{ev_under['ev_pct']}%** | Edge **+{ev_under['edge_pct']}%** | "
+                    f"Stake Kelly 1/4: **{ev_under['kelly_quarter_pct']}%**"
+                )
+            else:
+                st.warning(
+                    f"⚠️ **LONGSHOT EV+ EN UNDER {target_line} (Alta Varianza):** La cuota **{book_odds_under}** paga bien "
+                    f"(EV **+{ev_under['ev_pct']}%**), pero la probabilidad real es baja (**{sim_results['prob_under']}%**). "
+                    f"Stake reducido Kelly 1/8: **{ev_under['kelly_quarter_pct']}%**"
+                )
             if st.button("💾 Registrar UNDER en Bitácora", key="save_manual_under"):
                 append_pick_to_journal(
                     date_str=today_nba_date.strftime("%Y-%m-%d"),
