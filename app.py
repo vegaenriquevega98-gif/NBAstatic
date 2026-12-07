@@ -10,7 +10,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------
-# CONFIGURACIÓN DE PÁGINA Y ESTILOS UI
+# CONFIGURACIÓN DE PÁGINA Y ESTILOS UI MODERNOS
 # ---------------------------------------------------------
 st.set_page_config(
     page_title="NBA Quant Analytics Pro",
@@ -28,7 +28,6 @@ st.markdown(
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }
 
-    /* Fondo principal con degradado sutil radial */
     .stApp {
         background: radial-gradient(circle at 12% 0%, #131C31 0%, #090D16 48%, #060911 100%);
         color: #F3F4F6;
@@ -40,13 +39,11 @@ st.markdown(
         max-width: 1440px;
     }
 
-    /* Sidebar elegante con borde fino */
     section[data-testid="stSidebar"] {
         background-color: #0B101B;
         border-right: 1px solid rgba(255, 255, 255, 0.06);
     }
 
-    /* Tarjetas métricas estilo Terminal Cuantitativa */
     div[data-testid="stMetric"] {
         background: linear-gradient(145deg, rgba(22, 30, 48, 0.85), rgba(13, 18, 30, 0.92));
         border: 1px solid rgba(255, 255, 255, 0.08);
@@ -68,12 +65,11 @@ st.markdown(
     }
     div[data-testid="stMetricValue"] div {
         font-family: 'JetBrains Mono', monospace;
-        font-size: 1.45rem !important;
+        font-size: 1.40rem !important;
         font-weight: 700 !important;
         color: #F9FAFB !important;
     }
 
-    /* Navegación por pestañas estilo Píldora (Segmented Control) */
     div[data-baseweb="tab-list"] {
         background-color: rgba(17, 24, 39, 0.85);
         padding: 6px;
@@ -105,7 +101,6 @@ st.markdown(
         display: none !important;
     }
 
-    /* Botones modernos */
     .stButton > button {
         border-radius: 10px;
         font-weight: 600;
@@ -126,14 +121,12 @@ st.markdown(
         box-shadow: 0 4px 14px rgba(16, 185, 129, 0.3);
     }
 
-    /* Tablas y DataFrames */
     div[data-testid="stDataFrame"] {
         border: 1px solid rgba(255, 255, 255, 0.08);
         border-radius: 12px;
         overflow: hidden;
     }
 
-    /* Hero Card del Jugador */
     .player-hero-card {
         background: linear-gradient(135deg, rgba(23, 32, 53, 0.92) 0%, rgba(13, 19, 33, 0.96) 100%);
         border: 1px solid rgba(59, 130, 246, 0.22);
@@ -185,6 +178,15 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# ---------------------------------------------------------
+# CONSTANTES GLOBALES
+# ---------------------------------------------------------
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    )
+}
 
 NBA_TZ = ZoneInfo("America/New_York")
 
@@ -196,6 +198,18 @@ SEASON_OPTIONS = {
 
 DISCRETE_METRICS = {"3PM", "STL", "BLK", "STOCKS", "TOV"}
 SCORING_PACE_METRICS = {"PTS", "PRA", "PR", "PA", "3PM"}
+
+METRIC_SPANISH_NAMES = {
+    "PTS": "Puntos",
+    "REB": "Rebotes",
+    "AST": "Asistencias",
+    "3PM": "Triples",
+    "PRA": "Pts+Reb+Ast (PRA)",
+    "PR": "Pts+Reb (PR)",
+    "PA": "Pts+Ast (PA)",
+    "RA": "Reb+Ast (RA)",
+    "STOCKS": "Robos+Tapones",
+}
 
 ODDS_MARKET_MAP = {
     "player_points": ("PTS", "Puntos (PTS)"),
@@ -253,7 +267,7 @@ def compute_no_vig_pair(odds_over: float, odds_under: float) -> dict:
 def evaluate_bet_value(model_prob_pct: float, decimal_odds: float) -> dict:
     """
     Calcula Probabilidad Implícita, Edge, Valor Esperado (EV%), Índice de Calidad EV
-    (penalizando longshots de baja probabilidad y alta varianza) y Stake Kelly ajustado.
+    y Stake Kelly ajustado.
     """
     if decimal_odds <= 1.0 or model_prob_pct <= 0.0:
         return {
@@ -273,7 +287,6 @@ def evaluate_bet_value(model_prob_pct: float, decimal_odds: float) -> dict:
     implied_prob = (1.0 / decimal_odds) * 100.0
     edge_pct = model_prob_pct - implied_prob
     ev_pct = ((p * decimal_odds) - 1.0) * 100.0
-
     ev_quality_score = ev_pct * (p ** 0.5) if ev_pct > 0.0 else ev_pct
 
     is_value = ev_pct > 0.0
@@ -1301,12 +1314,13 @@ def build_expert_2_per_game_picks(
     season: int,
     weight_recent: float = 0.40,
     min_minutes: float = 22.0,
+    allowed_metrics: tuple[str, ...] = ("PTS", "REB", "AST", "3PM", "PRA", "PR", "PA", "RA", "STOCKS"),
 ) -> pd.DataFrame:
     """
-    Analizador Experto Multi-Factor:
-    Evalúa todos los históricos (Temporada, L10, L5, Hit Rate, Consistencia),
-    Defensa/Pace del rival, Descanso B2B, Localía, Líneas Vegas y Parte Médico
-    para extraer estrictamente 1 jugador por equipo (2 jugadores por juego).
+    Analizador Experto Multi-Mercado:
+    Evalúa todos los históricos (Temporada, L10, L5, Hit Rates), Defensa/Pace del rival,
+    Descanso B2B, Localía, Líneas Vegas y Parte Médico en mercados individuales (PTS, REB, AST, 3PM, STOCKS)
+    y combinados (PRA, PR, PA, RA) para extraer 1 jugador por equipo (2 jugadores por juego).
     """
     games = fetch_scoreboard_by_date(date_yyyymmdd)
     if not games:
@@ -1337,12 +1351,35 @@ def build_expert_2_per_game_picks(
         f"{date_yyyymmdd[:4]}-{date_yyyymmdd[4:6]}-{date_yyyymmdd[6:8]}", errors="coerce"
     )
 
-    candidate_lines = {
-        "PTS": [9.5, 14.5, 17.5, 19.5, 22.5, 24.5, 27.5, 29.5],
-        "REB": [3.5, 5.5, 7.5, 9.5, 11.5],
-        "AST": [3.5, 5.5, 7.5, 9.5],
+    # Líneas realistas por categoría individual y combinada
+    all_candidate_lines = {
+        "PTS": [9.5, 11.5, 13.5, 15.5, 17.5, 19.5, 21.5, 24.5, 27.5, 29.5],
+        "REB": [3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 11.5],
+        "AST": [2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5],
         "3PM": [0.5, 1.5, 2.5, 3.5],
-        "PRA": [14.5, 19.5, 24.5, 29.5, 34.5, 39.5, 44.5],
+        "STOCKS": [1.5, 2.5],
+        "PRA": [14.5, 18.5, 22.5, 25.5, 29.5, 34.5, 39.5, 44.5],
+        "PR": [12.5, 15.5, 18.5, 21.5, 24.5, 27.5, 31.5],
+        "PA": [12.5, 15.5, 18.5, 21.5, 24.5, 27.5, 31.5],
+        "RA": [6.5, 8.5, 10.5, 12.5, 14.5, 17.5],
+    }
+
+    candidate_lines = {
+        m: lines for m, lines in all_candidate_lines.items() if m in allowed_metrics
+    }
+
+    # Bonificación ligera de especialidad para que mercados puros (PTS, REB, AST, 3PM)
+    # compitan en igualdad de condiciones con sumas de varias estadísticas (PRA)
+    specialty_weight = {
+        "PTS": 1.5,
+        "REB": 1.5,
+        "AST": 1.5,
+        "3PM": 1.2,
+        "STOCKS": 1.0,
+        "PR": 0.5,
+        "PA": 0.5,
+        "RA": 0.5,
+        "PRA": 0.0,
     }
 
     expert_selections = []
@@ -1354,14 +1391,12 @@ def build_expert_2_per_game_picks(
                 "team_abbr": g["away_abbr"],
                 "opp_abbr": g["home_abbr"],
                 "loc_label": "Visitante",
-                "rival_tag": f"@ {g['home_abbr']}",
             },
             {
                 "team_id": g["home_id"],
                 "team_abbr": g["home_abbr"],
                 "opp_abbr": g["away_abbr"],
                 "loc_label": "Local",
-                "rival_tag": f"vs {g['away_abbr']}",
             },
         ]
 
@@ -1412,6 +1447,9 @@ def build_expert_2_per_game_picks(
                     mean_l10 = float(s_all.head(10).mean())
                     mean_l5 = float(s_all.head(5).mean())
 
+                    if mean_all <= 0.4:
+                        continue
+
                     loc_mult = 1.0
                     if len(df_loc) >= 3 and mean_all > 0.2:
                         ratio = float(df_loc[metric].mean()) / mean_all
@@ -1421,7 +1459,8 @@ def build_expert_2_per_game_picks(
                     total_mult = float(np.clip(loc_mult * opp_m * rest_mult * ou_mult * blowout_mult, 0.85, 1.22))
 
                     for line in lines:
-                        if line > mean_all * 1.15 or line < mean_all * 0.50:
+                        # La línea debe representar un reto real cercano a su producción (entre 72% y 108% de su media)
+                        if line > mean_all * 1.08 or line < mean_all * 0.72:
                             continue
 
                         sim = calculate_prop_probabilities(
@@ -1436,15 +1475,18 @@ def build_expert_2_per_game_picks(
                         hr_l10 = sim["hit_rate_l10"]
                         hr_all = sim["hit_rate_all"]
 
-                        if prob_m < 62.0 or hr_l10 < 60.0:
+                        # Exigir consistencia real sin inflar líneas excesivamente bajas
+                        if prob_m < 60.0 or prob_m > 88.0 or hr_l10 < 60.0:
                             continue
 
                         momentum_bonus = 2.0 if mean_l5 >= mean_all else -1.5
+                        spec_bonus = specialty_weight.get(metric, 0.0)
                         expert_score = (
-                            (0.45 * prob_m)
-                            + (0.30 * hr_l10)
+                            (0.42 * prob_m)
+                            + (0.33 * hr_l10)
                             + (0.25 * hr_all)
                             + momentum_bonus
+                            + spec_bonus
                         )
 
                         if (best_team_candidate is None) or (expert_score > best_team_candidate["_score"]):
@@ -1456,6 +1498,7 @@ def build_expert_2_per_game_picks(
                             if inj:
                                 razones.append(f"⚠️ {inj['status']}")
 
+                            cat_es = METRIC_SPANISH_NAMES.get(metric, metric)
                             best_team_candidate = {
                                 "_score": expert_score,
                                 "Partido": g["matchup"],
@@ -1464,7 +1507,8 @@ def build_expert_2_per_game_picks(
                                 "Jugador": p["name"],
                                 "Pos": p["position"],
                                 "Salud": inj["tag"] if inj else "🟢 Activo",
-                                "Pick Recomendado": f"Over {line} {metric}",
+                                "Categoría": cat_es,
+                                "Pick Recomendado": f"Over {line} {metric} ({cat_es})",
                                 "_metric": metric,
                                 "_line": line,
                                 "Proy. Ajustada": sim["projected_mean"],
@@ -2249,10 +2293,20 @@ def append_pick_to_journal(
 # ---------------------------------------------------------
 # INTERFAZ DE USUARIO (SIDEBAR Y PANEL PRINCIPAL)
 # ---------------------------------------------------------
-st.title("🏀 NBA Quantitative Analytics & EV+ Command Center")
-st.caption(
-    "Selecciones Élite por Juego • Proyección Automática Próximo Partido • Radar PRA por fecha • "
-    "Buscador 3PM • Monte Carlo 10K • Escáner EV+ No-Vig"
+st.markdown(
+    """
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.8rem;">
+        <div>
+            <span style="font-size:0.75rem; font-weight:700; letter-spacing:0.12em; color:#60A5FA; text-transform:uppercase;">
+                NBA QUANT ENGINE • v2.6 PRO
+            </span>
+            <h1 style="margin:0; font-size:1.85rem; font-weight:800; letter-spacing:-0.02em; color:#F9FAFB;">
+                🏀 NBA Analytics & EV+ Command Center
+            </h1>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
 
 today_nba_date = datetime.now(NBA_TZ).date()
@@ -2445,62 +2499,65 @@ if active_game_context and selected_team_id:
 # ---------------------------------------------------------
 # CABECERA EJECUTIVA DEL PERFIL DEL JUGADOR Y PRÓXIMO PARTIDO
 # ---------------------------------------------------------
-with st.container():
-    col_img, col_bio, col_ctx, col_team = st.columns([1.1, 4.0, 2.7, 1.2])
+st.markdown('<div class="player-hero-card">', unsafe_allow_html=True)
+col_img, col_bio, col_ctx, col_team = st.columns([1.0, 4.1, 2.8, 1.0])
 
-    with col_img:
-        if player_obj["headshot"]:
-            st.image(player_obj["headshot"], width=112)
-        else:
-            st.markdown("### 🏀")
+with col_img:
+    if player_obj["headshot"]:
+        st.image(player_obj["headshot"], width=105)
+    else:
+        st.markdown("### 🏀")
 
-    with col_bio:
-        if player_injury:
-            badge_cls = "badge-out" if player_injury["severity"] == "out" else "badge-gtd"
-            badge_txt = f"{player_injury['tag']} — {player_injury['detail']}"
-        else:
-            badge_cls = "badge-healthy"
-            badge_txt = "🟢 Activo / Disponible"
+with col_bio:
+    if player_injury:
+        badge_cls = "badge-out" if player_injury["severity"] == "out" else "badge-gtd"
+        badge_txt = f"{player_injury['tag']} — {player_injury['detail']}"
+    else:
+        badge_cls = "badge-healthy"
+        badge_txt = "🟢 Activo / Disponible"
 
+    uso_avg_val = float(df_filtered["Uso_36m"].mean()) if "Uso_36m" in df_filtered.columns else 0.0
+    st.markdown(
+        f"<div style='font-size:1.45rem; font-weight:800; color:#F9FAFB; margin-bottom:6px;'>"
+        f"{player_obj['name']} <span style='color:#60A5FA; font-family:JetBrains Mono, monospace;'>#{player_obj['jersey']}</span> "
+        f"<span class='{badge_cls}'>{badge_txt}</span></div>"
+        f"<div style='margin-bottom:8px;'>"
+        f"<span class='hero-pill'>{selected_team_obj.get('abbr', '')} • {selected_team_obj['name'] if selected_team_obj else ''}</span>"
+        f"<span class='hero-pill'>Pos: {player_obj['position']}</span>"
+        f"<span class='hero-pill'>{player_obj['height']} / {player_obj['weight']}</span>"
+        f"<span class='hero-pill'>Uso 36m: {uso_avg_val:.1f}</span>"
+        f"</div>"
+        f"<span style='font-size:0.82rem; color:#9CA3AF;'>Muestra histórica ({location_filter}): {len(df_filtered)} PJ en {season_label}</span>",
+        unsafe_allow_html=True,
+    )
+
+with col_ctx:
+    if active_game_context:
+        loc_str = "Local (vs)" if is_next_home else "Visitante (@)"
+        g_date_lbl = active_game_context.get("date_str", "")
+        ou_txt = f"{active_game_context['over_under']}" if active_game_context.get("over_under") else "N/D"
+        sp_txt = active_game_context.get("odds_details") or (
+            f"{active_game_context['spread']}" if active_game_context.get("spread") is not None else "N/D"
+        )
+        adj_m = next_game_proj_ctx["adj_means"]
         st.markdown(
-            f"### {player_obj['name']} &nbsp; `#{player_obj['jersey']}` &nbsp; "
-            f"<span class='{badge_cls}'>{badge_txt}</span>",
+            f"<div style='background:rgba(9,13,22,0.65); border:1px solid rgba(255,255,255,0.07); border-radius:12px; padding:10px 14px;'>"
+            f"<div style='font-size:0.75rem; color:#9CA3AF; text-transform:uppercase; font-weight:700;'>Próximo Encuentro • {g_date_lbl}</div>"
+            f"<div style='font-size:1.0rem; font-weight:700; color:#F3F4F6; margin:2px 0;'>{active_game_context['matchup']} <span style='font-size:0.8rem; color:#60A5FA;'>({loc_str} • {next_game_proj_ctx['rest_tag']})</span></div>"
+            f"<div style='font-size:0.8rem; color:#D1D5DB; margin-bottom:6px;'>Vegas O/U: <b>{ou_txt}</b> | Línea: <b>{sp_txt}</b></div>"
+            f"<div style='font-family:JetBrains Mono, monospace; font-size:0.82rem; color:#34D399; font-weight:700;'>"
+            f"PROY: {adj_m['PTS']}P • {adj_m['REB']}R • {adj_m['AST']}A • {adj_m['PRA']} PRA</div>"
+            f"</div>",
             unsafe_allow_html=True,
         )
-        st.markdown(
-            f"**Franquicia:** {selected_team_obj['name'] if selected_team_obj else ''} ({selected_team_obj.get('abbr', '')})  •  "
-            f"**Pos:** {player_obj['position']}  •  **Edad:** {player_obj['age']}  •  "
-            f"**Físico:** {player_obj['height']} / {player_obj['weight']}"
-        )
-        uso_avg_val = float(df_filtered["Uso_36m"].mean()) if "Uso_36m" in df_filtered.columns else 0.0
-        st.caption(
-            f"Muestra histórica ({location_filter}): {len(df_filtered)} PJ en {season_label}  •  "
-            f"Índice Uso (36m): {uso_avg_val:.1f}"
-        )
+    else:
+        st.info("Sin próximo partido programado en calendario.")
 
-    with col_ctx:
-        if active_game_context:
-            loc_str = "Local (vs)" if is_next_home else "Visitante (@)"
-            g_date_lbl = active_game_context.get("date_str", "")
-            st.markdown(
-                f"**Próximo Partido ({g_date_lbl}):**\n`{active_game_context['matchup']}` ({loc_str}) • `{next_game_proj_ctx['rest_tag']}`"
-            )
-            ou_txt = f"{active_game_context['over_under']}" if active_game_context.get("over_under") else "N/D"
-            sp_txt = active_game_context.get("odds_details") or (
-                f"{active_game_context['spread']}" if active_game_context.get("spread") is not None else "N/D"
-            )
-            adj_m = next_game_proj_ctx["adj_means"]
-            st.markdown(
-                f"**Vegas:** Total `{ou_txt}` | Línea `{sp_txt}`\n\n"
-                f"**Proy. Próx. Juego:** **{adj_m['PTS']} PTS** • **{adj_m['REB']} REB** • "
-                f"**{adj_m['AST']} AST** • **{adj_m['PRA']} PRA**"
-            )
-        else:
-            st.markdown("**Contexto de Cartelera:**\nSin próximo partido programado en el calendario.")
+with col_team:
+    if selected_team_obj and selected_team_obj.get("logo"):
+        st.image(selected_team_obj["logo"], width=78)
 
-    with col_team:
-        if selected_team_obj and selected_team_obj.get("logo"):
-            st.image(selected_team_obj["logo"], width=80)
+st.markdown("</div>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------
 # NAVEGACIÓN MODULAR POR PESTAÑAS EJECUTIVAS
@@ -2536,38 +2593,58 @@ with tab_expert_picks:
     st.markdown("### 🏆 Analizador Experto: Top 2 Jugadores por Juego (1 por Equipo)")
     st.caption(
         "Audita todos los históricos (Temporada, L10, L5, Hit Rates), Localía, Defensa/Pace del rival, "
-        "Fatiga B2B, Líneas Vegas y Parte Médico para extraer **exactamente 1 jugador por equipo** con su prop más sólido."
+        "Fatiga B2B, Líneas Vegas y Parte Médico para extraer **exactamente 1 jugador por equipo** "
+        "indicando su mejor mercado específico (**Puntos, Rebotes, Asistencias, Triples o Combinadas**)."
     )
 
-    exp_c1, exp_c2, exp_c3 = st.columns([1.3, 1.5, 0.8])
+    exp_c1, exp_c2, exp_c3, exp_c4 = st.columns([1.2, 1.5, 1.3, 0.7])
     with exp_c1:
         exp_date = st.date_input(
-            "Fecha de la jornada a auditar",
+            "Fecha de la jornada",
             value=selected_context_date,
             key="expert_date_picker",
         )
     with exp_c2:
+        exp_market_scope = st.selectbox(
+            "Mercados a evaluar",
+            [
+                "Todos los Mercados (PTS, REB, AST, 3PM, Combinadas)",
+                "Solo Mercados Individuales (PTS, REB, AST, 3PM, STOCKS)",
+                "Solo Puntos, Rebotes y Asistencias (PTS, REB, AST)",
+            ],
+            index=0,
+            key="exp_market_scope",
+        )
+    with exp_c3:
         exp_min_mins = st.slider(
-            "Minutos mínimos de rotación (L10)",
+            "Minutos mínimos (L10)",
             min_value=16,
             max_value=34,
             value=22,
             key="expert_min_mins",
         )
-    with exp_c3:
+    with exp_c4:
         st.write("")
-        if st.button("🔄 Recalcular", key="refresh_expert_board", help="Actualizar análisis con datos frescos"):
+        if st.button("🔄", key="refresh_expert_board", help="Recalcular selecciones con datos frescos"):
             build_expert_2_per_game_picks.clear()
             fetch_scoreboard_by_date.clear()
             fetch_nba_injuries.clear()
 
+    if exp_market_scope == "Solo Mercados Individuales (PTS, REB, AST, 3PM, STOCKS)":
+        allowed_tuple = ("PTS", "REB", "AST", "3PM", "STOCKS")
+    elif exp_market_scope == "Solo Puntos, Rebotes y Asistencias (PTS, REB, AST)":
+        allowed_tuple = ("PTS", "REB", "AST")
+    else:
+        allowed_tuple = ("PTS", "REB", "AST", "3PM", "PRA", "PR", "PA", "RA", "STOCKS")
+
     exp_date_str = exp_date.strftime("%Y%m%d")
-    with st.spinner(f"Auditando históricos y contexto de toda la cartelera del {exp_date.strftime('%Y-%m-%d')}..."):
+    with st.spinner(f"Auditando históricos multi-mercado de toda la cartelera del {exp_date.strftime('%Y-%m-%d')}..."):
         df_expert = build_expert_2_per_game_picks(
             exp_date_str,
             selected_season,
             weight_recent=recent_weight,
             min_minutes=float(exp_min_mins),
+            allowed_metrics=allowed_tuple,
         )
 
     if df_expert.empty:
@@ -2598,7 +2675,7 @@ with tab_expert_picks:
             for idx, (_, row) in enumerate(grp.iterrows()):
                 with g_cols[idx % 2]:
                     st.metric(
-                        label=f"{row['Equipo']} • {row['Jugador']} ({row['Pos']}) — {row['Salud']}",
+                        label=f"{row['Equipo']} • {row['Jugador']} ({row['Pos']}) • [{row['Categoría']}]",
                         value=f"{row['Pick Recomendado']}",
                         delta=f"Prob: {row['Prob. Modelo (%)']}% | HR L10: {row['Hit Rate L10 (%)']}% | Cuota Justa: {row['Cuota Justa']}",
                     )
@@ -2610,7 +2687,7 @@ with tab_expert_picks:
         st.divider()
         st.markdown("#### 📊 Tabla Consolidada de Selecciones (2 por Juego)")
         cols_export = [
-            "Partido", "Equipo", "Jugador", "Salud", "Pick Recomendado",
+            "Partido", "Equipo", "Jugador", "Salud", "Categoría", "Pick Recomendado",
             "Proy. Ajustada", "Prom. Temp / L10", "Prob. Modelo (%)",
             "Hit Rate L10 (%)", "Hit Rate Temp (%)", "Cuota Justa",
             "Índice Confianza", "Factores Clave"
@@ -3369,15 +3446,15 @@ with tab_context_mc:
             go.Histogram(
                 x=mc_res["samples"],
                 nbinsx=35,
-                marker_color="#40C4FF",
-                opacity=0.82,
+                marker_color="#3B82F6",
+                opacity=0.85,
                 name="Simulaciones (10,000)",
             )
         )
         fig_mc.add_vline(
             x=mc_line,
             line_dash="dash",
-            line_color="#FFD600",
+            line_color="#FBBF24",
             line_width=2.5,
             annotation_text=f"Línea: {mc_line} (Over: {mc_res['prob_over']}%)",
             annotation_position="top right",
@@ -3387,6 +3464,8 @@ with tab_context_mc:
             xaxis_title=mc_metric,
             yaxis_title="Frecuencia (Escenarios)",
             template="plotly_dark",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(17,24,39,0.5)",
             height=410,
             margin=dict(l=20, r=20, t=50, b=20),
             showlegend=False,
@@ -3437,6 +3516,8 @@ with tab_sgp_corr:
             fig_heat.update_layout(
                 title=f"Mapa de Correlación ({corr_metric})",
                 template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(17,24,39,0.5)",
                 height=420,
                 margin=dict(l=20, r=20, t=50, b=20),
             )
@@ -3530,7 +3611,7 @@ with tab_odds_ev:
                     if not matched_event:
                         st.warning(
                             f"El equipo **{selected_team_obj['name']}** no tiene un partido abierto con mercados "
-                            "de Player Props publicados en este momento (las casas suelen abrirlos horas antes del salto inicial)."
+                            "de Player Props publicados en este momento."
                         )
                     else:
                         event_data, quota_msg = fetch_event_player_props(
@@ -3550,8 +3631,7 @@ with tab_odds_ev:
 
                         if df_odds_scan.empty:
                             st.warning(
-                                f"Aún no hay cuotas publicadas específicamente para **{player_obj['name']}** "
-                                "en este partido (puede estar marcado como cuestionable/lesionado o las líneas aún no abren)."
+                                f"Aún no hay cuotas publicadas específicamente para **{player_obj['name']}** en este partido."
                             )
                         else:
                             df_odds_scan = df_odds_scan[
@@ -3564,16 +3644,14 @@ with tab_odds_ev:
 
                             if df_odds_scan.empty:
                                 st.info(
-                                    f"No hay cuotas que cumplan con Probabilidad >= {min_prob_filter}% y Cuota <= {max_odds_filter}. "
-                                    "Ajusta los filtros de arriba si deseas inspeccionar cuotas más altas."
+                                    f"No hay cuotas que cumplan con Probabilidad >= {min_prob_filter}% y Cuota <= {max_odds_filter}."
                                 )
                             else:
                                 ev_count = int((df_odds_scan["EV (%)"] > 0.0).sum())
                                 if ev_count > 0:
                                     best_bet = df_odds_scan.iloc[0]
                                     st.success(
-                                        f"🚨 **Se detectaron {ev_count} cuotas EV+ realistas** para {player_obj['name']} "
-                                        f"(Prob >= {min_prob_filter}% y Cuota <= {max_odds_filter}). "
+                                        f"🚨 **Se detectaron {ev_count} cuotas EV+ realistas** para {player_obj['name']}. "
                                         f"Mejor oportunidad: **{best_bet['Mercado']} — {best_bet['Selección']}** en **{best_bet['Casa']}** "
                                         f"a cuota **{best_bet['Cuota Casa']}** (Prob. Modelo: **{best_bet['Prob. Modelo (%)']}%** | "
                                         f"**EV: +{best_bet['EV (%)']}%** | Edge Real: +{best_bet['Edge Real (%)']}%)."
@@ -3730,7 +3808,7 @@ with tab_odds_ev:
         plot_df["Etiqueta"] = plot_df["Fecha"].str[5:] + " " + plot_df["Rival"]
 
         bar_colors = [
-            "#00C853" if val > target_line else "#FF5252"
+            "#10B981" if val > target_line else "#EF4444"
             for val in plot_df[selected_metric]
         ]
 
@@ -3749,7 +3827,7 @@ with tab_odds_ev:
         fig.add_hline(
             y=target_line,
             line_dash="dash",
-            line_color="#FFD600",
+            line_color="#FBBF24",
             line_width=2.5,
             annotation_text=f"Línea: {target_line}",
             annotation_position="top left",
@@ -3758,7 +3836,7 @@ with tab_odds_ev:
         fig.add_hline(
             y=sim_results["projected_mean"],
             line_dash="dot",
-            line_color="#40C4FF",
+            line_color="#38BDF8",
             line_width=2,
             annotation_text=f"Proy. Próx. Partido: {sim_results['projected_mean']}",
             annotation_position="bottom right",
@@ -3769,6 +3847,8 @@ with tab_odds_ev:
             xaxis_title="Partido",
             yaxis_title=selected_metric,
             template="plotly_dark",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(17,24,39,0.5)",
             height=470,
             margin=dict(l=20, r=20, t=50, b=20),
             showlegend=False,
@@ -3872,7 +3952,7 @@ with tab_journal:
                     x=list(range(1, len(equity_df) + 1)),
                     y=equity_df["Acumulado (u)"],
                     mode="lines+markers",
-                    line=dict(color="#00E676", width=2.5),
+                    line=dict(color="#10B981", width=2.5),
                     name="Beneficio Acumulado (u)",
                 )
             )
@@ -3881,6 +3961,8 @@ with tab_journal:
                 xaxis_title="Número de Pick Resuelto",
                 yaxis_title="Unidades (u)",
                 template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(17,24,39,0.5)",
                 height=320,
                 margin=dict(l=20, r=20, t=45, b=20),
             )
