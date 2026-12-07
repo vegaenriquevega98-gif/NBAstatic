@@ -159,8 +159,6 @@ def evaluate_bet_value(model_prob_pct: float, decimal_odds: float) -> dict:
     edge_pct = model_prob_pct - implied_prob
     ev_pct = ((p * decimal_odds) - 1.0) * 100.0
 
-    # Calidad EV: pondera el EV% por la probabilidad real de ocurrencia para priorizar
-    # selecciones con probabilidad sólida frente a longshots extremos de alta varianza
     ev_quality_score = ev_pct * (p ** 0.5) if ev_pct > 0.0 else ev_pct
 
     is_value = ev_pct > 0.0
@@ -207,7 +205,7 @@ def ensure_derived_gamelog_columns(df: pd.DataFrame) -> pd.DataFrame:
 
     out = df.copy()
 
-    for base_col in ["MIN", "PTS", "REB", "AST", "3PM", "FGA", "FTA", "STL", "BLK", "TOV"]:
+    for base_col in ["MIN", "PTS", "REB", "AST", "3PM", "3PA", "FGA", "FTA", "STL", "BLK", "TOV"]:
         if base_col not in out.columns:
             out[base_col] = 0.0
         else:
@@ -1182,6 +1180,345 @@ def build_daily_pra_board(
     return df_board
 
 
+@st.cache_data(ttl=300)
+def build_expert_2_per_game_picks(
+    date_yyyymmdd: str,
+    season: int,
+    weight_recent: float = 0.40,
+    min_minutes: float = 22.0,
+) -> pd.DataFrame:
+    """
+    Analizador Experto Multi-Factor:
+    Evalúa todos los históricos (Temporada, L10, L5, Hit Rate, Consistencia),
+    Defensa/Pace del rival, Descanso B2B, Localía, Líneas Vegas y Parte Médico
+    para extraer estrictamente 1 jugador por equipo (2 jugadores por juego).
+    """
+    games = fetch_scoreboard_by_date(date_yyyymmdd)
+    if not games:
+        return pd.DataFrame()
+
+    injuries_idx = fetch_nba_injuries()
+    def_profiles = fetch_team_defensive_profiles()
+
+    unique_team_ids = list({g["away_id"] for g in games} | {g["home_id"] for g in games})
+    rosters_by_team: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        for tid, plist in zip(unique_team_ids, ex.map(_fetch_roster_raw, unique_team_ids)):
+            rosters_by_team[tid] = plist
+
+    all_player_ids = list({
+        p["id"]
+        for tid in unique_team_ids
+        for p in rosters_by_team.get(tid, [])
+    })
+
+    gamelogs_by_player: dict[str, pd.DataFrame] = {}
+    with ThreadPoolExecutor(max_workers=14) as ex:
+        gl_results = list(ex.map(lambda pid: _fetch_gamelog_raw(pid, season), all_player_ids))
+        for pid, df_gl in zip(all_player_ids, gl_results):
+            gamelogs_by_player[pid] = df_gl
+
+    target_dt = pd.to_datetime(
+        f"{date_yyyymmdd[:4]}-{date_yyyymmdd[4:6]}-{date_yyyymmdd[6:8]}", errors="coerce"
+    )
+
+    candidate_lines = {
+        "PTS": [9.5, 14.5, 17.5, 19.5, 22.5, 24.5, 27.5, 29.5],
+        "REB": [3.5, 5.5, 7.5, 9.5, 11.5],
+        "AST": [3.5, 5.5, 7.5, 9.5],
+        "3PM": [0.5, 1.5, 2.5, 3.5],
+        "PRA": [14.5, 19.5, 24.5, 29.5, 34.5, 39.5, 44.5],
+    }
+
+    expert_selections = []
+
+    for g in games:
+        sides = [
+            {
+                "team_id": g["away_id"],
+                "team_abbr": g["away_abbr"],
+                "opp_abbr": g["home_abbr"],
+                "loc_label": "Visitante",
+                "rival_tag": f"@ {g['home_abbr']}",
+            },
+            {
+                "team_id": g["home_id"],
+                "team_abbr": g["home_abbr"],
+                "opp_abbr": g["away_abbr"],
+                "loc_label": "Local",
+                "rival_tag": f"vs {g['away_abbr']}",
+            },
+        ]
+
+        for side in sides:
+            team_roster = rosters_by_team.get(side["team_id"], [])
+            opp_prof = def_profiles.get(side["opp_abbr"], {})
+            opp_raw_factor = float(opp_prof.get("adj_factor", 1.0)) if opp_prof else 1.0
+            def_rank = opp_prof.get("def_rank", "?")
+            pace_rank = opp_prof.get("pace_rank", "?")
+
+            ou_val = g.get("over_under")
+            sp_val = g.get("spread")
+            ou_mult = float(np.clip(ou_val / 226.0, 0.96, 1.05)) if (ou_val and ou_val > 180.0) else 1.0
+
+            best_team_candidate = None
+
+            for p in team_roster:
+                pid = p["id"]
+                inj = lookup_player_injury(injuries_idx, pid, p["name"])
+                if inj and (inj["severity"] == "out" or "doubt" in str(inj["status"]).lower()):
+                    continue
+
+                df_gl = gamelogs_by_player.get(pid, pd.DataFrame())
+                if df_gl.empty or len(df_gl) < 5:
+                    continue
+
+                min_l10 = float(df_gl["MIN"].head(10).mean())
+                if min_l10 < min_minutes:
+                    continue
+
+                blowout_mult = (
+                    0.97 if (sp_val is not None and abs(sp_val) >= 14.0 and min_l10 >= 28.0) else 1.0
+                )
+
+                last_dt = pd.to_datetime(df_gl.iloc[0]["Fecha"], errors="coerce")
+                if pd.notna(last_dt) and pd.notna(target_dt):
+                    r_days = max(0, int((target_dt - last_dt).days) - 1)
+                else:
+                    r_days = 1
+                rest_mult = 0.96 if r_days == 0 else (1.015 if r_days >= 2 else 1.0)
+                rest_txt = "0d B2B" if r_days == 0 else ("1d Normal" if r_days == 1 else "2+d Desc.")
+
+                df_loc = df_gl[df_gl["Localía"] == side["loc_label"]]
+
+                for metric, lines in candidate_lines.items():
+                    s_all = df_gl[metric].astype(float)
+                    mean_all = float(s_all.mean())
+                    mean_l10 = float(s_all.head(10).mean())
+                    mean_l5 = float(s_all.head(5).mean())
+
+                    loc_mult = 1.0
+                    if len(df_loc) >= 3 and mean_all > 0.2:
+                        ratio = float(df_loc[metric].mean()) / mean_all
+                        loc_mult = float(np.clip(1.0 + 0.25 * (ratio - 1.0), 0.94, 1.06))
+
+                    opp_m = opp_raw_factor if metric in SCORING_PACE_METRICS else (1.0 + 0.50 * (opp_raw_factor - 1.0))
+                    total_mult = float(np.clip(loc_mult * opp_m * rest_mult * ou_mult * blowout_mult, 0.85, 1.22))
+
+                    for line in lines:
+                        if line > mean_all * 1.15 or line < mean_all * 0.50:
+                            continue
+
+                        sim = calculate_prop_probabilities(
+                            df_gl,
+                            metric,
+                            line,
+                            weight_recent=weight_recent,
+                            context_multiplier=total_mult,
+                        )
+
+                        prob_m = sim["prob_over"]
+                        hr_l10 = sim["hit_rate_l10"]
+                        hr_all = sim["hit_rate_all"]
+
+                        if prob_m < 62.0 or hr_l10 < 60.0:
+                            continue
+
+                        momentum_bonus = 2.0 if mean_l5 >= mean_all else -1.5
+                        expert_score = (
+                            (0.45 * prob_m)
+                            + (0.30 * hr_l10)
+                            + (0.25 * hr_all)
+                            + momentum_bonus
+                        )
+
+                        if (best_team_candidate is None) or (expert_score > best_team_candidate["_score"]):
+                            razones = [
+                                f"Def #{def_rank} / Pace #{pace_rank}",
+                                f"Ajuste ctx {(total_mult - 1.0) * 100:+.1f}%",
+                                rest_txt,
+                            ]
+                            if inj:
+                                razones.append(f"⚠️ {inj['status']}")
+
+                            best_team_candidate = {
+                                "_score": expert_score,
+                                "Partido": g["matchup"],
+                                "Horario / Estado": g["status_detail"],
+                                "Equipo": side["team_abbr"],
+                                "Jugador": p["name"],
+                                "Pos": p["position"],
+                                "Salud": inj["tag"] if inj else "🟢 Activo",
+                                "Pick Recomendado": f"Over {line} {metric}",
+                                "_metric": metric,
+                                "_line": line,
+                                "Proy. Ajustada": sim["projected_mean"],
+                                "Prom. Temp / L10": f"{round(mean_all, 1)} / {round(mean_l10, 1)}",
+                                "Prob. Modelo (%)": prob_m,
+                                "Hit Rate L10 (%)": hr_l10,
+                                "Hit Rate Temp (%)": hr_all,
+                                "Cuota Justa": sim["fair_odds_over"],
+                                "Índice Confianza": round(expert_score, 1),
+                                "Factores Clave": " • ".join(razones),
+                            }
+
+            if best_team_candidate is not None:
+                expert_selections.append(best_team_candidate)
+
+    if not expert_selections:
+        return pd.DataFrame()
+
+    df_out = pd.DataFrame(expert_selections)
+    return df_out.reset_index(drop=True)
+
+
+@st.cache_data(ttl=300)
+def build_daily_3pm_board(
+    date_yyyymmdd: str,
+    event_ids_tuple: tuple[str, ...],
+    season: int,
+    weight_recent: float = 0.40,
+) -> pd.DataFrame:
+    """
+    Construye el escáner diario de Triples (3PM) por jugador aplicando
+    Distribución de Poisson ajustada por rival, descanso B2B y parte médico.
+    """
+    all_games = fetch_scoreboard_by_date(date_yyyymmdd)
+    if not all_games:
+        return pd.DataFrame()
+
+    target_games = [g for g in all_games if not event_ids_tuple or g["event_id"] in event_ids_tuple]
+    if not target_games:
+        return pd.DataFrame()
+
+    injuries_idx = fetch_nba_injuries()
+    def_profiles = fetch_team_defensive_profiles()
+
+    active_event_ids = [g["event_id"] for g in target_games if g["state"] in {"in", "post"}]
+    live_stats_by_player: dict[str, dict] = {}
+    if active_event_ids:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for res_dict in ex.map(_fetch_live_boxscore_raw, active_event_ids):
+                live_stats_by_player.update(res_dict)
+
+    team_tasks = []
+    for g in target_games:
+        team_tasks.append({
+            "team_id": g["away_id"],
+            "team_abbr": g["away_abbr"],
+            "opp_abbr": g["home_abbr"],
+            "rival_lbl": f"@ {g['home_abbr']}",
+            "matchup": g["matchup"],
+        })
+        team_tasks.append({
+            "team_id": g["home_id"],
+            "team_abbr": g["home_abbr"],
+            "opp_abbr": g["away_abbr"],
+            "rival_lbl": f"vs {g['away_abbr']}",
+            "matchup": g["matchup"],
+        })
+
+    unique_team_ids = list({t["team_id"] for t in team_tasks if t["team_id"]})
+    rosters_by_team: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        for tid, plist in zip(unique_team_ids, ex.map(_fetch_roster_raw, unique_team_ids)):
+            rosters_by_team[tid] = plist
+
+    player_entries = [
+        {**p, **tinfo}
+        for tinfo in team_tasks
+        for p in rosters_by_team.get(tinfo["team_id"], [])
+    ]
+    if not player_entries:
+        return pd.DataFrame()
+
+    unique_player_ids = list({p["id"] for p in player_entries})
+    gamelogs_by_player: dict[str, pd.DataFrame] = {}
+    with ThreadPoolExecutor(max_workers=14) as ex:
+        gl_results = list(ex.map(lambda pid: _fetch_gamelog_raw(pid, season), unique_player_ids))
+        for pid, df_gl in zip(unique_player_ids, gl_results):
+            gamelogs_by_player[pid] = df_gl
+
+    target_dt = pd.to_datetime(f"{date_yyyymmdd[:4]}-{date_yyyymmdd[4:6]}-{date_yyyymmdd[6:8]}", errors="coerce")
+    rows = []
+
+    for p in player_entries:
+        pid = p["id"]
+        df_gl = gamelogs_by_player.get(pid, pd.DataFrame())
+        if df_gl.empty or len(df_gl) < 3:
+            continue
+
+        inj_info = lookup_player_injury(injuries_idx, pid, p["name"])
+        health_label = inj_info["tag"] if inj_info else "🟢 Activo"
+        is_out = bool(inj_info and inj_info["severity"] == "out")
+
+        opp_prof = def_profiles.get(p["opp_abbr"], {})
+        opp_factor = float(opp_prof.get("adj_factor", 1.0)) if opp_prof else 1.0
+
+        last_g_dt = pd.to_datetime(df_gl.iloc[0]["Fecha"], errors="coerce")
+        if pd.notna(last_g_dt) and pd.notna(target_dt):
+            r_days = int((target_dt - last_g_dt).days) - 1
+            rest_factor = 0.96 if r_days == 0 else (1.015 if r_days >= 2 else 1.0)
+        else:
+            rest_factor = 1.0
+
+        s_3pm = df_gl["3PM"].astype(float)
+        s_3pa = df_gl["3PA"].astype(float)
+        s_min = df_gl["MIN"].astype(float)
+
+        prom_temp = float(s_3pm.mean())
+        prom_l10 = float(s_3pm.head(10).mean())
+        prom_l5 = float(s_3pm.head(5).mean())
+        min_l10 = float(s_min.head(10).mean())
+        tpa_l10 = float(s_3pa.head(10).mean())
+        pct_3p = (float(s_3pm.sum()) / float(s_3pa.sum()) * 100.0) if float(s_3pa.sum()) > 0 else 0.0
+
+        lambda_base = (1.0 - weight_recent) * prom_temp + weight_recent * prom_l10
+        lambda_adj = max(lambda_base * opp_factor * rest_factor, 0.01)
+
+        p_1 = round((1.0 - poisson.cdf(0, lambda_adj)) * 100.0, 1)
+        p_2 = round((1.0 - poisson.cdf(1, lambda_adj)) * 100.0, 1)
+        p_3 = round((1.0 - poisson.cdf(2, lambda_adj)) * 100.0, 1)
+        p_4 = round((1.0 - poisson.cdf(3, lambda_adj)) * 100.0, 1)
+
+        l10_arr = s_3pm.head(10)
+        hr10_1 = round(float((l10_arr >= 1).mean() * 100.0), 0)
+        hr10_2 = round(float((l10_arr >= 2).mean() * 100.0), 0)
+        hr10_3 = round(float((l10_arr >= 3).mean() * 100.0), 0)
+        hr10_4 = round(float((l10_arr >= 4).mean() * 100.0), 0)
+
+        racha_l5 = " - ".join(str(int(x)) for x in s_3pm.head(5).tolist())
+        live_info = live_stats_by_player.get(pid)
+        live_3pm = live_info["live_3pm"] if live_info else np.nan
+
+        rows.append({
+            "Jugador": p["name"],
+            "Salud": health_label,
+            "_is_out": is_out,
+            "Equipo": p["team_abbr"],
+            "Rival": p["rival_lbl"],
+            "Partido": p["matchup"],
+            "3PM Vivo/Final": live_3pm,
+            "MIN (L10)": round(min_l10, 1),
+            "3PA (L10)": round(tpa_l10, 1),
+            "3P% Temp": round(pct_3p, 1),
+            "Prom L5": round(prom_l5, 2),
+            "Prom L10": round(prom_l10, 2),
+            "λ Proy. 3PM": round(lambda_adj, 2),
+            "Racha L5 (3PM)": racha_l5,
+            "Prob 1+ (%)": p_1,
+            "HR L10 (1+)": hr10_1,
+            "Prob 2+ (%)": p_2,
+            "HR L10 (2+)": hr10_2,
+            "Prob 3+ (%)": p_3,
+            "HR L10 (3+)": hr10_3,
+            "Prob 4+ (%)": p_4,
+            "HR L10 (4+)": hr10_4,
+        })
+
+    return pd.DataFrame(rows)
+
+
 # ---------------------------------------------------------
 # EXTRACCIÓN DE CUOTAS DE PLAYER PROPS (THE ODDS API v4 + NO-VIG)
 # ---------------------------------------------------------
@@ -1232,8 +1569,7 @@ def parse_and_scan_player_odds(
 ) -> pd.DataFrame:
     """
     Cruza todas las cuotas extraídas de las casas de apuestas para el jugador
-    contra las probabilidades del modelo estadístico ajustado al próximo partido,
-    distinguiendo entre oportunidades sólidas (EV+ realista) y longshots de alta varianza.
+    contra las probabilidades del modelo estadístico ajustado al próximo partido.
     """
     target_norm = _normalize_text(player_name)
     bookmakers = event_odds_json.get("bookmakers", [])
@@ -1295,7 +1631,6 @@ def parse_and_scan_player_odds(
                         vig_str = "N/D"
                         edge_novig = val_metrics["edge_pct"]
 
-                    # Clasificación consciente de la varianza y probabilidad real de ocurrencia
                     if val_metrics["ev_pct"] >= 6.0 and edge_novig >= 3.5 and model_prob >= 50.0:
                         signal = "🔥 ERROR CLARO (Prob. Alta + EV+)"
                     elif val_metrics["ev_pct"] > 0.0 and model_prob >= 45.0:
@@ -1801,8 +2136,8 @@ def append_pick_to_journal(
 # ---------------------------------------------------------
 st.title("🏀 NBA Quantitative Analytics & EV+ Command Center")
 st.caption(
-    "Proyección Automática Próximo Partido • Radar PRA por fecha • Parte Médico y Uso On/Off • "
-    "Monte Carlo 10K • Correlaciones SGP • Escáner EV+ No-Vig"
+    "Selecciones Élite por Juego • Proyección Automática Próximo Partido • Radar PRA por fecha • "
+    "Buscador 3PM • Monte Carlo 10K • Escáner EV+ No-Vig"
 )
 
 today_nba_date = datetime.now(NBA_TZ).date()
@@ -2056,7 +2391,9 @@ with st.container():
 # NAVEGACIÓN MODULAR POR PESTAÑAS EJECUTIVAS
 # ---------------------------------------------------------
 (
+    tab_expert_picks,
     tab_daily_pra,
+    tab_3pm_finder,
     tab_profile_proj,
     tab_context_mc,
     tab_sgp_corr,
@@ -2065,7 +2402,9 @@ with st.container():
     tab_gamelog,
 ) = st.tabs(
     [
+        "🏆 Selecciones Élite (2 por Juego)",
         "🗓️ Radar PRA Jornada",
+        "🎯 Buscador 3PM (Triples)",
         "📊 Proyecciones y Logros",
         "🧠 Contexto, Lesiones On/Off y Monte Carlo",
         "🔗 Correlaciones SGP",
@@ -2076,7 +2415,143 @@ with st.container():
 )
 
 # =========================================================
-# PESTAÑA 1: RADAR PRA DE LA JORNADA POR FECHA
+# PESTAÑA 1: ANALIZADOR EXPERTO — 2 JUGADORES POR JUEGO (1 POR EQUIPO)
+# =========================================================
+with tab_expert_picks:
+    st.markdown("### 🏆 Analizador Experto: Top 2 Jugadores por Juego (1 por Equipo)")
+    st.caption(
+        "Audita todos los históricos (Temporada, L10, L5, Hit Rates), Localía, Defensa/Pace del rival, "
+        "Fatiga B2B, Líneas Vegas y Parte Médico para extraer **exactamente 1 jugador por equipo** con su prop más sólido."
+    )
+
+    exp_c1, exp_c2, exp_c3 = st.columns([1.3, 1.5, 0.8])
+    with exp_c1:
+        exp_date = st.date_input(
+            "Fecha de la jornada a auditar",
+            value=selected_context_date,
+            key="expert_date_picker",
+        )
+    with exp_c2:
+        exp_min_mins = st.slider(
+            "Minutos mínimos de rotación (L10)",
+            min_value=16,
+            max_value=34,
+            value=22,
+            key="expert_min_mins",
+        )
+    with exp_c3:
+        st.write("")
+        if st.button("🔄 Recalcular", key="refresh_expert_board", help="Actualizar análisis con datos frescos"):
+            build_expert_2_per_game_picks.clear()
+            fetch_scoreboard_by_date.clear()
+            fetch_nba_injuries.clear()
+
+    exp_date_str = exp_date.strftime("%Y%m%d")
+    with st.spinner(f"Auditando históricos y contexto de toda la cartelera del {exp_date.strftime('%Y-%m-%d')}..."):
+        df_expert = build_expert_2_per_game_picks(
+            exp_date_str,
+            selected_season,
+            weight_recent=recent_weight,
+            min_minutes=float(exp_min_mins),
+        )
+
+    if df_expert.empty:
+        st.info(
+            f"No hay partidos programados o suficientes datos históricos para el **{exp_date.strftime('%Y-%m-%d')}**."
+        )
+    else:
+        total_games_cov = df_expert["Partido"].nunique()
+        avg_prob_exp = round(float(df_expert["Prob. Modelo (%)"].mean()), 1)
+        avg_hr10_exp = round(float(df_expert["Hit Rate L10 (%)"].mean()), 1)
+        top_global = df_expert.sort_values("Índice Confianza", ascending=False).iloc[0]
+
+        ek1, ek2, ek3, ek4 = st.columns(4)
+        ek1.metric("Juegos Auditados", f"{total_games_cov}")
+        ek2.metric("Selecciones (1 por Equipo)", f"{len(df_expert)}")
+        ek3.metric("Prob. Modelo / HR L10 Medio", f"{avg_prob_exp}% / {avg_hr10_exp}%")
+        ek4.metric(
+            "Pick #1 de la Jornada",
+            f"{top_global['Jugador']} ({top_global['Equipo']})",
+            f"{top_global['Pick Recomendado']} ({top_global['Prob. Modelo (%)']}%)",
+        )
+
+        st.divider()
+
+        for matchup_name, grp in df_expert.groupby("Partido", sort=False):
+            st.markdown(f"#### 🏟️ {matchup_name} &nbsp; `({grp.iloc[0]['Horario / Estado']})`")
+            g_cols = st.columns(2)
+            for idx, (_, row) in enumerate(grp.iterrows()):
+                with g_cols[idx % 2]:
+                    st.metric(
+                        label=f"{row['Equipo']} • {row['Jugador']} ({row['Pos']}) — {row['Salud']}",
+                        value=f"{row['Pick Recomendado']}",
+                        delta=f"Prob: {row['Prob. Modelo (%)']}% | HR L10: {row['Hit Rate L10 (%)']}% | Cuota Justa: {row['Cuota Justa']}",
+                    )
+                    st.caption(
+                        f"**Proy. Ajustada:** `{row['Proy. Ajustada']}` (Temp/L10: `{row['Prom. Temp / L10']}`) • "
+                        f"**HR Temp:** `{row['Hit Rate Temp (%)']}%` • {row['Factores Clave']}"
+                    )
+
+        st.divider()
+        st.markdown("#### 📊 Tabla Consolidada de Selecciones (2 por Juego)")
+        cols_export = [
+            "Partido", "Equipo", "Jugador", "Salud", "Pick Recomendado",
+            "Proy. Ajustada", "Prom. Temp / L10", "Prob. Modelo (%)",
+            "Hit Rate L10 (%)", "Hit Rate Temp (%)", "Cuota Justa",
+            "Índice Confianza", "Factores Clave"
+        ]
+        st.dataframe(
+            df_expert[cols_export],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Prob. Modelo (%)": st.column_config.ProgressColumn(
+                    "Prob. Modelo (%)", min_value=0, max_value=100, format="%.1f%%"
+                ),
+                "Hit Rate L10 (%)": st.column_config.ProgressColumn(
+                    "Hit Rate L10 (%)", min_value=0, max_value=100, format="%.1f%%"
+                ),
+            },
+        )
+
+        st.markdown("#### 💾 Enviar Selección Élite a la Bitácora ROI / CLV")
+        b_c1, b_c2, b_c3 = st.columns([2.2, 1.1, 1.1])
+        pick_options = [
+            f"{r['Partido']} | {r['Jugador']} ({r['Equipo']}) — {r['Pick Recomendado']} (Cuota Justa: {r['Cuota Justa']})"
+            for _, r in df_expert.iterrows()
+        ]
+        with b_c1:
+            chosen_pick_str = st.selectbox("Seleccionar pick:", pick_options, key="exp_journal_sel")
+        chosen_row = df_expert.iloc[pick_options.index(chosen_pick_str)]
+        with b_c2:
+            exp_book_odds = st.number_input(
+                "Cuota ofrecida (Decimal):",
+                min_value=1.01,
+                max_value=20.0,
+                value=float(max(1.20, chosen_row["Cuota Justa"])),
+                step=0.05,
+                key="exp_journal_odds",
+            )
+        with b_c3:
+            st.write("")
+            if st.button("💾 Guardar en Bitácora", key="save_expert_pick_btn", type="primary"):
+                val_check = evaluate_bet_value(float(chosen_row["Prob. Modelo (%)"]), exp_book_odds)
+                append_pick_to_journal(
+                    date_str=exp_date.strftime("%Y-%m-%d"),
+                    player=chosen_row["Jugador"],
+                    team=chosen_row["Equipo"],
+                    market=chosen_row["_metric"],
+                    selection=f"Over {chosen_row['_line']}",
+                    book="Analizador Élite",
+                    odds_taken=exp_book_odds,
+                    model_prob=float(chosen_row["Prob. Modelo (%)"]),
+                    ev_pct=val_check["ev_pct"],
+                    stake_u=max(0.25, val_check["kelly_quarter_pct"]),
+                )
+                st.toast(f"Pick de {chosen_row['Jugador']} guardado en Bitácora ROI / CLV.")
+
+# =========================================================
+# PESTAÑA 2: RADAR PRA DE LA JORNADA POR FECHA
 # =========================================================
 with tab_daily_pra:
     st.markdown("### 🗓️ Radar PRA de la Jornada: Jugadores y Partidos por Fecha")
@@ -2216,7 +2691,184 @@ with tab_daily_pra:
             )
 
 # =========================================================
-# PESTAÑA 2: PROYECCIONES Y RADAR DE LOGROS (DD / TD)
+# PESTAÑA 3: BUSCADOR DE TRIPLES (3PM) — MODELO POISSON
+# =========================================================
+with tab_3pm_finder:
+    st.markdown("### 🎯 Buscador de Jugadores Más Probables de Triples (3PM)")
+    st.caption(
+        "Escáner diario de triples por jugador mediante **Distribución de Poisson** ajustada por "
+        "defensa/ritmo del rival, descanso B2B y parte médico oficial."
+    )
+
+    t3_c1, t3_c2, t3_c3, t3_c4, t3_c5 = st.columns([1.2, 1.8, 1.5, 1.2, 0.7])
+    with t3_c1:
+        t3_date = st.date_input(
+            "Fecha de jornada",
+            value=selected_context_date,
+            key="t3_date_picker",
+        )
+    t3_date_str = t3_date.strftime("%Y%m%d")
+    t3_games = fetch_scoreboard_by_date(t3_date_str)
+
+    with t3_c2:
+        if t3_games:
+            t3_game_opts = ["Todos los partidos del día"] + [g["label"] for g in t3_games]
+            t3_game_sel = st.selectbox("Filtrar partido", t3_game_opts, key="t3_game_sel")
+        else:
+            t3_game_sel = "Todos los partidos del día"
+            st.selectbox("Filtrar partido", ["Sin partidos programados"], disabled=True, key="t3_no_games")
+
+    with t3_c3:
+        t3_line_sel = st.selectbox(
+            "Línea de Triples (3PM)",
+            [
+                "1+ Triple (Over 0.5)",
+                "2+ Triples (Over 1.5)",
+                "3+ Triples (Over 2.5)",
+                "4+ Triples (Over 3.5)",
+            ],
+            index=1,
+            key="t3_line_sel",
+        )
+
+    with t3_c4:
+        t3_hide_out = st.checkbox("Ocultar lesionados (OUT)", value=True, key="t3_hide_out")
+
+    with t3_c5:
+        st.write("")
+        if st.button("🔄", key="refresh_3pm_board", help="Refrescar datos de triples"):
+            build_daily_3pm_board.clear()
+            fetch_scoreboard_by_date.clear()
+
+    f3_c1, f3_c2 = st.columns(2)
+    with f3_c1:
+        t3_min_mins = st.slider("Minutos mínimos promedio (L10)", 10, 38, 22, key="t3_min_mins")
+    with f3_c2:
+        t3_min_3pa = st.slider("Intentos de triple mínimos (3PA L10)", 1.0, 12.0, 4.0, step=0.5, key="t3_min_3pa")
+
+    if not t3_games:
+        st.info(f"📅 No hay partidos NBA programados para el **{t3_date.strftime('%Y-%m-%d')}**.")
+    else:
+        if t3_game_sel == "Todos los partidos del día":
+            t3_event_ids = tuple(g["event_id"] for g in t3_games)
+        else:
+            matched_t3_g = next((g for g in t3_games if g["label"] == t3_game_sel), None)
+            t3_event_ids = (matched_t3_g["event_id"],) if matched_t3_g else tuple()
+
+        with st.spinner(f"Calculando probabilidades Poisson de triples para el {t3_date.strftime('%Y-%m-%d')}..."):
+            df_3pm_raw = build_daily_3pm_board(
+                t3_date_str,
+                t3_event_ids,
+                selected_season,
+                weight_recent=recent_weight,
+            )
+
+        if df_3pm_raw.empty:
+            st.warning("No se encontraron estadísticas suficientes para esta jornada.")
+        else:
+            df_3pm = df_3pm_raw.copy()
+            if t3_hide_out:
+                df_3pm = df_3pm[~df_3pm["_is_out"]].copy()
+
+            df_3pm = df_3pm[
+                (df_3pm["MIN (L10)"] >= t3_min_mins) & (df_3pm["3PA (L10)"] >= t3_min_3pa)
+            ].copy()
+
+            mapa_t3 = {
+                "1+ Triple (Over 0.5)": ("Prob 1+ (%)", "HR L10 (1+)", "Over 0.5"),
+                "2+ Triples (Over 1.5)": ("Prob 2+ (%)", "HR L10 (2+)", "Over 1.5"),
+                "3+ Triples (Over 2.5)": ("Prob 3+ (%)", "HR L10 (3+)", "Over 2.5"),
+                "4+ Triples (Over 3.5)": ("Prob 4+ (%)", "HR L10 (4+)", "Over 3.5"),
+            }
+            col_prob_3, col_hr_3, sel_short = mapa_t3[t3_line_sel]
+
+            df_3pm["Cuota Justa"] = np.where(
+                df_3pm[col_prob_3] > 0, np.round(100.0 / df_3pm[col_prob_3], 2), 99.0
+            )
+            df_3pm["Score Confianza"] = np.round(
+                (0.60 * df_3pm[col_prob_3]) + (0.40 * df_3pm[col_hr_3]), 1
+            )
+            df_3pm = df_3pm.sort_values(
+                by=["Score Confianza", "λ Proy. 3PM"], ascending=False
+            ).reset_index(drop=True)
+
+            if df_3pm.empty:
+                st.warning("Ningún jugador cumple los filtros actuales de minutos e intentos de triple.")
+            else:
+                st.markdown(f"#### 🏆 Top Candidatos — {t3_line_sel}")
+                top3_t = df_3pm.head(3)
+                top_cols = st.columns(min(3, len(top3_t)))
+                for idx, (_, row) in enumerate(top3_t.iterrows()):
+                    with top_cols[idx]:
+                        st.metric(
+                            label=f"#{idx+1} {row['Jugador']} ({row['Equipo']} {row['Rival']})",
+                            value=f"{row[col_prob_3]}% Poisson",
+                            delta=f"HR L10: {int(row[col_hr_3])}% | Cuota Justa: {row['Cuota Justa']}",
+                        )
+                        st.caption(
+                            f"λ Proy: {row['λ Proy. 3PM']} | 3PA L10: {row['3PA (L10)']} | Racha L5: [{row['Racha L5 (3PM)']}]"
+                        )
+
+                cols_vista_3pm = [
+                    "Jugador", "Salud", "Equipo", "Rival", "3PM Vivo/Final",
+                    "MIN (L10)", "3PA (L10)", "3P% Temp", "Prom L5", "Prom L10",
+                    "λ Proy. 3PM", "Racha L5 (3PM)", col_prob_3, col_hr_3,
+                    "Cuota Justa", "Score Confianza"
+                ]
+                st.dataframe(
+                    df_3pm[cols_vista_3pm],
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        col_prob_3: st.column_config.ProgressColumn(
+                            col_prob_3, min_value=0, max_value=100, format="%.1f%%"
+                        ),
+                        col_hr_3: st.column_config.ProgressColumn(
+                            col_hr_3, min_value=0, max_value=100, format="%.0f%%"
+                        ),
+                    },
+                )
+
+                st.divider()
+                st.markdown("#### 💰 Verificador Rápido +EV y Registro en Bitácora")
+                ev3_c1, ev3_c2, ev3_c3, ev3_c4 = st.columns([1.8, 1.2, 1.3, 1.2])
+                with ev3_c1:
+                    jug_3_sel = st.selectbox("Jugador:", df_3pm["Jugador"].tolist(), key="ev3_jug_sel")
+                fila_3 = df_3pm[df_3pm["Jugador"] == jug_3_sel].iloc[0]
+
+                with ev3_c2:
+                    cuota_3_casa = st.number_input(
+                        "Cuota Casa (Decimal):", min_value=1.01, max_value=30.0, value=1.85, step=0.05, key="ev3_cuota"
+                    )
+
+                val_3 = evaluate_bet_value(float(fila_3[col_prob_3]), cuota_3_casa)
+                with ev3_c3:
+                    st.metric(
+                        label=f"EV ({sel_short} 3PM)",
+                        value=f"{val_3['ev_pct']:+.1f}%",
+                        delta="APOSTAR (+EV)" if val_3["is_value"] else "SIN VALOR (-EV)",
+                        delta_color="normal" if val_3["is_value"] else "inverse",
+                    )
+
+                with ev3_c4:
+                    st.write("")
+                    if st.button("💾 Guardar en Bitácora", key="save_3pm_pick"):
+                        append_pick_to_journal(
+                            date_str=t3_date.strftime("%Y-%m-%d"),
+                            player=fila_3["Jugador"],
+                            team=fila_3["Equipo"],
+                            market="3PM",
+                            selection=sel_short,
+                            book="Buscador 3PM",
+                            odds_taken=cuota_3_casa,
+                            model_prob=float(fila_3[col_prob_3]),
+                            ev_pct=val_3["ev_pct"],
+                            stake_u=max(0.25, val_3["kelly_quarter_pct"]),
+                        )
+                        st.toast(f"Pick 3PM de {fila_3['Jugador']} guardado en Bitácora ROI / CLV.")
+
+# =========================================================
+# PESTAÑA 4: PROYECCIONES Y RADAR DE LOGROS (DD / TD)
 # =========================================================
 with tab_profile_proj:
     st.markdown("### 📊 Promedios Generales vs. Forma Reciente (Últimos 5 Juegos)")
@@ -2338,7 +2990,7 @@ with tab_profile_proj:
         )
 
 # =========================================================
-# PESTAÑA 3: CONTEXTO DEL PARTIDO, LESIONES ON/OFF Y MONTE CARLO
+# PESTAÑA 5: CONTEXTO DEL PARTIDO, LESIONES ON/OFF Y MONTE CARLO
 # =========================================================
 with tab_context_mc:
     st.markdown("### 🏟️ Contexto del Partido: Líneas Vegas, Ajuste por Rival y Fatiga (B2B)")
@@ -2627,7 +3279,7 @@ with tab_context_mc:
         st.plotly_chart(fig_mc, use_container_width=True)
 
 # =========================================================
-# PESTAÑA 4: CORRELACIONES DE EQUIPO (SAME GAME PARLAY)
+# PESTAÑA 6: CORRELACIONES DE EQUIPO (SAME GAME PARLAY)
 # =========================================================
 with tab_sgp_corr:
     st.markdown("### 🔗 Matriz de Correlaciones del Equipo (Same Game Parlay / Combinadas)")
@@ -2680,7 +3332,7 @@ with tab_sgp_corr:
             st.dataframe(df_corr_pairs, use_container_width=True, hide_index=True)
 
 # =========================================================
-# PESTAÑA 5: ESCÁNER DE CUOTAS EV+ (NO-VIG) Y SIMULADOR MANUAL
+# PESTAÑA 7: ESCÁNER DE CUOTAS EV+ (NO-VIG) Y SIMULADOR MANUAL
 # =========================================================
 with tab_odds_ev:
     st.markdown("### 💰 Escáner de Cuotas y Detección de Errores (Value Bets / EV+ & No-Vig)")
@@ -2700,7 +3352,6 @@ with tab_odds_ev:
         else None
     )
 
-    # Controles de realismo / control de varianza
     filt_c1, filt_c2, filt_c3 = st.columns([1.4, 1.4, 1.6])
     with filt_c1:
         min_prob_filter = st.slider(
@@ -2788,7 +3439,6 @@ with tab_odds_ev:
                                 "en este partido (puede estar marcado como cuestionable/lesionado o las líneas aún no abren)."
                             )
                         else:
-                            # Aplicar filtros de probabilidad mínima y cuota máxima para descartar trampas de cuota alta
                             df_odds_scan = df_odds_scan[
                                 (df_odds_scan["Prob. Modelo (%)"] >= float(min_prob_filter))
                                 & (df_odds_scan["Cuota Casa"] <= float(max_odds_filter))
@@ -3011,7 +3661,7 @@ with tab_odds_ev:
         st.plotly_chart(fig, use_container_width=True)
 
 # =========================================================
-# PESTAÑA 6: BITÁCORA DE RENDIMIENTO (ROI / CLV)
+# PESTAÑA 8: BITÁCORA DE RENDIMIENTO (ROI / CLV)
 # =========================================================
 with tab_journal:
     st.markdown("### 📒 Bitácora de Picks EV+ y Auditoría de Rendimiento (ROI & CLV)")
@@ -3043,7 +3693,7 @@ with tab_journal:
     if df_j.empty:
         st.info(
             "Aún no tienes picks registrados en esta sesión. Puedes guardar picks directamente desde la pestaña "
-            "**💰 Cuotas EV+ (No-Vig) y Simulador** o restaurar un CSV arriba."
+            "**🏆 Selecciones Élite (2 por Juego)** o **💰 Cuotas EV+ (No-Vig) y Simulador**."
         )
     else:
         edited_j = st.data_editor(
@@ -3133,7 +3783,7 @@ with tab_journal:
             )
 
 # =========================================================
-# PESTAÑA 7: GAME LOG COMPLETO Y EXPORTACIÓN CSV
+# PESTAÑA 9: GAME LOG COMPLETO Y EXPORTACIÓN CSV
 # =========================================================
 with tab_gamelog:
     st.markdown("### 📋 Registro Completo de Partidos (Game Log)")
