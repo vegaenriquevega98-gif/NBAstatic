@@ -1,8 +1,11 @@
+
 import streamlit as st
 import requests
 import pandas as pd
 import numpy as np
 import unicodedata
+import json
+import time
 import plotly.graph_objects as go
 from concurrent.futures import ThreadPoolExecutor
 from scipy.stats import norm, poisson
@@ -16,7 +19,7 @@ st.set_page_config(
     page_title="NBA Quant Analytics Pro",
     page_icon="🏀",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 st.markdown(
@@ -34,7 +37,7 @@ st.markdown(
     }
 
     .block-container {
-        padding-top: 1.5rem;
+        padding-top: 1.3rem;
         padding-bottom: 2.5rem;
         max-width: 1440px;
     }
@@ -65,7 +68,7 @@ st.markdown(
     }
     div[data-testid="stMetricValue"] div {
         font-family: 'JetBrains Mono', monospace;
-        font-size: 1.40rem !important;
+        font-size: 1.38rem !important;
         font-weight: 700 !important;
         color: #F9FAFB !important;
     }
@@ -222,6 +225,8 @@ ODDS_MARKET_MAP = {
     "player_rebounds_assists": ("RA", "Reb+Ast (RA)"),
     "player_blocks_steals": ("STOCKS", "Robos+Tapones (STOCKS)"),
 }
+
+LIVE_QUEUE_FILE = "live_chat_queue.json"
 
 
 # ---------------------------------------------------------
@@ -401,6 +406,67 @@ def ensure_derived_gamelog_columns(df: pd.DataFrame) -> pd.DataFrame:
             out["Descanso"] = "1d (Normal)"
 
     return out
+
+
+# ---------------------------------------------------------
+# COLA DE TIKTOK LIVE (SOPORTE LOCAL JSON + GOOGLE SHEETS OPCIONAL)
+# ---------------------------------------------------------
+def load_tiktok_live_queue() -> list[dict]:
+    """
+    Lee los pedidos del chat en vivo desde:
+    1) Google Sheets (si está configurado [gcp_service_account] + TIKTOK_SHEET_ID en Secrets)
+    2) Archivo local live_chat_queue.json (cuando corre en PC o Termux)
+    3) Estado en sesión (st.session_state)
+    """
+    items: list[dict] = []
+
+    # Intentar leer desde Google Sheets si está configurado en Secrets
+    try:
+        if hasattr(st, "secrets") and "gcp_service_account" in st.secrets and "TIKTOK_SHEET_ID" in st.secrets:
+            import gspread
+            gc = gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
+            sh = gc.open_by_key(st.secrets["TIKTOK_SHEET_ID"])
+            ws = sh.sheet1
+            records = ws.get_all_records()
+            for r in reversed(records[-25:]):
+                if r.get("player_query"):
+                    items.append({
+                        "id": str(r.get("id", "")),
+                        "user": str(r.get("user", "espectador")),
+                        "raw_comment": str(r.get("raw_comment", "")),
+                        "player_query": str(r.get("player_query", "")),
+                        "line": _safe_float(r["line"]) if r.get("line") not in ("", None) else None,
+                        "market": str(r.get("market", "PRA")).upper(),
+                        "timestamp": str(r.get("timestamp", "")),
+                    })
+            if items:
+                return items
+    except Exception:
+        pass
+
+    # Fallback a archivo local JSON
+    try:
+        with open(LIVE_QUEUE_FILE, "r", encoding="utf-8") as f:
+            local_data = json.load(f)
+            if isinstance(local_data, list) and local_data:
+                return local_data
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+
+    return st.session_state.get("tiktok_live_queue", [])
+
+
+def push_tiktok_live_item(item: dict) -> None:
+    """Guarda un pedido en sesión y en el archivo local JSON."""
+    current = st.session_state.get("tiktok_live_queue", [])
+    current.insert(0, item)
+    current = current[:25]
+    st.session_state["tiktok_live_queue"] = current
+    try:
+        with open(LIVE_QUEUE_FILE, "w", encoding="utf-8") as f:
+            json.dump(current, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------
@@ -785,6 +851,40 @@ def _fetch_roster_raw(team_id: str) -> list[dict]:
 def fetch_team_roster(team_id: str) -> list[dict]:
     """Obtiene la plantilla activa de un equipo específico (con caché)."""
     return _fetch_roster_raw(team_id)
+
+
+@st.cache_data(ttl=3600)
+def build_global_player_directory() -> list[dict]:
+    """Indexa los 30 rosters de la NBA en paralelo para búsqueda instantánea en vivo."""
+    teams = fetch_nba_teams()
+    directory = []
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        rosters = list(ex.map(lambda t: _fetch_roster_raw(t["id"]), teams))
+        for team_obj, plist in zip(teams, rosters):
+            for p in plist:
+                directory.append({
+                    **p,
+                    "team_id": team_obj["id"],
+                    "team_abbr": team_obj["abbr"],
+                    "team_name": team_obj["name"],
+                    "team_logo": team_obj["logo"],
+                    "norm_name": _normalize_text(p["name"]),
+                })
+    return directory
+
+
+def resolve_player_from_query(query: str, directory: list[dict]) -> dict | None:
+    """Encuentra un jugador NBA por nombre completo o apellido (ej. 'Curry', 'Doncic')."""
+    q_norm = _normalize_text(query)
+    if not q_norm:
+        return None
+    for p in directory:
+        if p["norm_name"] == q_norm:
+            return p
+    matches = [p for p in directory if q_norm in p["norm_name"]]
+    if matches:
+        return matches[0]
+    return None
 
 
 def _fetch_gamelog_raw(athlete_id: str, season: int) -> pd.DataFrame:
@@ -1351,7 +1451,6 @@ def build_expert_2_per_game_picks(
         f"{date_yyyymmdd[:4]}-{date_yyyymmdd[4:6]}-{date_yyyymmdd[6:8]}", errors="coerce"
     )
 
-    # Líneas realistas por categoría individual y combinada
     all_candidate_lines = {
         "PTS": [9.5, 11.5, 13.5, 15.5, 17.5, 19.5, 21.5, 24.5, 27.5, 29.5],
         "REB": [3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 11.5],
@@ -1368,8 +1467,6 @@ def build_expert_2_per_game_picks(
         m: lines for m, lines in all_candidate_lines.items() if m in allowed_metrics
     }
 
-    # Bonificación ligera de especialidad para que mercados puros (PTS, REB, AST, 3PM)
-    # compitan en igualdad de condiciones con sumas de varias estadísticas (PRA)
     specialty_weight = {
         "PTS": 1.5,
         "REB": 1.5,
@@ -1459,7 +1556,6 @@ def build_expert_2_per_game_picks(
                     total_mult = float(np.clip(loc_mult * opp_m * rest_mult * ou_mult * blowout_mult, 0.85, 1.22))
 
                     for line in lines:
-                        # La línea debe representar un reto real cercano a su producción (entre 72% y 108% de su media)
                         if line > mean_all * 1.08 or line < mean_all * 0.72:
                             continue
 
@@ -1475,7 +1571,6 @@ def build_expert_2_per_game_picks(
                         hr_l10 = sim["hit_rate_l10"]
                         hr_all = sim["hit_rate_all"]
 
-                        # Exigir consistencia real sin inflar líneas excesivamente bajas
                         if prob_m < 60.0 or prob_m > 88.0 or hr_l10 < 60.0:
                             continue
 
@@ -2298,10 +2393,10 @@ st.markdown(
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.8rem;">
         <div>
             <span style="font-size:0.75rem; font-weight:700; letter-spacing:0.12em; color:#60A5FA; text-transform:uppercase;">
-                NBA QUANT ENGINE • v2.6 PRO
+                NBA QUANT ENGINE • v2.7 LIVE EDITION
             </span>
-            <h1 style="margin:0; font-size:1.85rem; font-weight:800; letter-spacing:-0.02em; color:#F9FAFB;">
-                🏀 NBA Analytics & EV+ Command Center
+            <h1 style="margin:0; font-size:1.75rem; font-weight:800; letter-spacing:-0.02em; color:#F9FAFB;">
+                🏀 NBA Analytics & TikTok Live Center
             </h1>
         </div>
     </div>
@@ -2563,6 +2658,7 @@ st.markdown("</div>", unsafe_allow_html=True)
 # NAVEGACIÓN MODULAR POR PESTAÑAS EJECUTIVAS
 # ---------------------------------------------------------
 (
+    tab_tiktok_live,
     tab_expert_picks,
     tab_daily_pra,
     tab_3pm_finder,
@@ -2574,6 +2670,7 @@ st.markdown("</div>", unsafe_allow_html=True)
     tab_gamelog,
 ) = st.tabs(
     [
+        "🔴 TikTok Live (En Vivo)",
         "🏆 Selecciones Élite (2 por Juego)",
         "🗓️ Radar PRA Jornada",
         "🎯 Buscador 3PM (Triples)",
@@ -2587,7 +2684,210 @@ st.markdown("</div>", unsafe_allow_html=True)
 )
 
 # =========================================================
-# PESTAÑA 1: ANALIZADOR EXPERTO — 2 JUGADORES POR JUEGO (1 POR EQUIPO)
+# PESTAÑA 1: CENTRO INTERACTIVO TIKTOK LIVE (CHAT + MÓVIL)
+# =========================================================
+with tab_tiktok_live:
+    st.markdown("### 🔴 Centro de Análisis Interactivo — TikTok Live")
+    st.caption(
+        "Analiza al instante cualquier jugador que pida tu audiencia en el Live. "
+        "Compatible con lectura automática del chat (`!pick Jugador Línea Mercado`) o entrada rápida desde el teléfono."
+    )
+
+    tl_top1, tl_top2, tl_top3 = st.columns([1.4, 1.5, 1.0])
+    with tl_top1:
+        auto_live_sync = st.toggle(
+            "🔄 Escucha automática del chat (cada 3s)",
+            value=False,
+            key="tl_auto_sync",
+            help="Actívalo cuando tengas el bot lector de chat corriendo en PC o Termux Android.",
+        )
+    with tl_top2:
+        st.code("!pick Doncic 32.5 PTS  |  !pick Curry 3.5 3PM", language="text")
+    with tl_top3:
+        if st.button("🗑️ Limpiar Cola", key="clear_tl_queue"):
+            st.session_state["tiktok_live_queue"] = []
+            try:
+                with open(LIVE_QUEUE_FILE, "w", encoding="utf-8") as f:
+                    json.dump([], f)
+            except OSError:
+                pass
+            st.rerun()
+
+    # Buscador instantáneo táctil para usar directamente desde el teléfono durante el Live
+    st.markdown("#### 📱 Consulta Rápida en Vivo (Toca y Analiza en 2 segundos)")
+    q_c1, q_c2, q_c3, q_c4, q_c5 = st.columns([1.3, 2.0, 1.1, 1.1, 1.0])
+    with q_c1:
+        tl_user_in = st.text_input("Usuario Chat", value="@espectador", key="tl_quick_user")
+    with q_c2:
+        tl_player_in = st.text_input(
+            "Nombre o Apellido NBA",
+            value="Stephen Curry",
+            placeholder="Ej: Jokic, Tatum, LeBron, Wemby...",
+            key="tl_quick_player",
+        )
+    with q_c3:
+        tl_market_in = st.selectbox(
+            "Mercado",
+            ["PTS", "REB", "AST", "3PM", "PRA", "PR", "PA", "RA", "STOCKS"],
+            index=0,
+            key="tl_quick_mkt",
+        )
+    with q_c4:
+        tl_line_in = st.number_input(
+            "Línea",
+            min_value=0.5,
+            max_value=80.0,
+            value=24.5,
+            step=0.5,
+            key="tl_quick_line",
+        )
+    with q_c5:
+        st.write("")
+        if st.button("⚡ ANALIZAR", type="primary", use_container_width=True, key="tl_quick_btn"):
+            push_tiktok_live_item({
+                "id": str(int(datetime.now().timestamp() * 1000)),
+                "user": tl_user_in.lstrip("@") or "espectador",
+                "raw_comment": f"!pick {tl_player_in} {tl_line_in} {tl_market_in}",
+                "player_query": tl_player_in.strip(),
+                "line": float(tl_line_in),
+                "market": tl_market_in,
+                "timestamp": datetime.now().strftime("%H:%M:%S"),
+            })
+
+    chat_queue = load_tiktok_live_queue()
+
+    if not chat_queue:
+        st.info(
+            "👆 Escribe el apellido de cualquier jugador arriba y presiona **⚡ ANALIZAR**, "
+            "o activa la **Escucha automática del chat** mientras transmites tu TikTok Live."
+        )
+    else:
+        with st.spinner("Consultando base de datos NBA en vivo..."):
+            global_dir = build_global_player_directory()
+
+        queue_labels = [
+            f"[{item['timestamp']}] @{item['user']} → {item['player_query']} ({item['line'] or 'Auto'} {item['market']})"
+            for item in chat_queue
+        ]
+        selected_q_idx = st.selectbox(
+            f"Cola de pedidos en vivo ({len(chat_queue)} recientes):",
+            range(len(queue_labels)),
+            format_func=lambda i: queue_labels[i],
+            key="tl_queue_selector",
+        )
+        active_req = chat_queue[selected_q_idx]
+        found_p = resolve_player_from_query(active_req["player_query"], global_dir)
+
+        if not found_p:
+            st.warning(f"No se encontró ningún jugador NBA activo que coincida con **'{active_req['player_query']}'**.")
+        else:
+            df_live_p = ensure_derived_gamelog_columns(
+                fetch_player_gamelog(found_p["id"], selected_season, _schema_v=4)
+            )
+            if df_live_p.empty:
+                st.warning(f"Sin datos históricos para **{found_p['name']}** en {season_label}.")
+            else:
+                mkt_code = active_req["market"] if active_req["market"] in df_live_p.columns else "PTS"
+                eval_line = (
+                    float(active_req["line"])
+                    if active_req["line"] is not None
+                    else max(0.5, round(float(df_live_p[mkt_code].mean()) * 2) / 2 - 0.5)
+                )
+
+                p_next_g = fetch_team_next_game(found_p["team_id"], selected_season)
+                p_roster = fetch_team_roster(found_p["team_id"])
+                p_ctx = compute_next_game_contextual_projection(
+                    df_full=df_live_p,
+                    player_id=found_p["id"],
+                    team_id=found_p["team_id"],
+                    roster=p_roster,
+                    injuries_global=injuries_global,
+                    def_profiles_global=def_profiles_global,
+                    next_game_ctx=p_next_g,
+                    weight_recent=recent_weight,
+                    season=selected_season,
+                )
+                ctx_mult = p_ctx["multipliers"].get(mkt_code, 1.0) if p_ctx["has_context"] else 1.0
+                sim_live = calculate_prop_probabilities(
+                    df_live_p, mkt_code, eval_line, weight_recent=recent_weight, context_multiplier=ctx_mult
+                )
+                p_inj = lookup_player_injury(injuries_global, found_p["id"], found_p["name"])
+
+                prob_o = sim_live["prob_over"]
+                cat_es_live = METRIC_SPANISH_NAMES.get(mkt_code, mkt_code)
+
+                if p_inj and p_inj["severity"] == "out":
+                    verdict_bg, verdict_txt = "#7F1D1D", f"🚑 JUGADOR DESCARTADO (OUT) — {p_inj['detail']}"
+                elif prob_o >= 64.0 and sim_live["hit_rate_l10"] >= 60.0:
+                    verdict_bg, verdict_txt = "#065F46", f"✅ OVER {eval_line} {mkt_code} ({cat_es_live}) — {prob_o}%"
+                elif (100.0 - prob_o) >= 64.0 and sim_live["hit_rate_l10"] <= 40.0:
+                    verdict_bg, verdict_txt = "#1E3A8A", f"✅ UNDER {eval_line} {mkt_code} ({cat_es_live}) — {100.0 - prob_o:.1f}%"
+                else:
+                    verdict_bg, verdict_txt = "#78350F", f"⚠️ LÍNEA AJUSTADA — Over {prob_o}% / Under {100.0 - prob_o:.1f}%"
+
+                next_match_str = f"Próx: {p_next_g['matchup']} ({p_next_g['date_str']})" if p_next_g else "Sin juego hoy"
+
+                st.markdown(
+                    f"""
+                    <div style="background:{verdict_bg}; border-radius:18px; padding:20px 24px; margin:12px 0; border:1px solid rgba(255,255,255,0.22); box-shadow:0 12px 28px rgba(0,0,0,0.4);">
+                        <div style="font-size:0.88rem; color:#E5E7EB; font-weight:700; letter-spacing:0.03em;">
+                            💬 PEDIDO POR: <span style="color:#FDE047;">@{active_req['user']}</span> &nbsp;•&nbsp; {next_match_str}
+                        </div>
+                        <div style="font-size:1.75rem; font-weight:800; color:#FFFFFF; margin:8px 0; line-height:1.2;">
+                            {found_p['name']} ({found_p['team_abbr']})<br>{verdict_txt}
+                        </div>
+                        <div style="font-family:'JetBrains Mono', monospace; font-size:0.96rem; color:#F9FAFB; margin-top:8px;">
+                            PROY. AJUSTADA: <b>{sim_live['projected_mean']} {mkt_code}</b> &nbsp;|&nbsp;
+                            HR L10: <b>{sim_live['hit_rate_l10']}%</b> &nbsp;|&nbsp;
+                            HR TEMP: <b>{sim_live['hit_rate_all']}%</b> &nbsp;|&nbsp;
+                            CUOTA JUSTA: <b>{sim_live['fair_odds_over']}</b>
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                # Tarjetas grandes visibles en pantalla vertical de celular
+                lk1, lk2, lk3, lk4 = st.columns(4)
+                lk1.metric(f"Prom. Temporada ({mkt_code})", f"{sim_live['mean_all']}")
+                lk2.metric(f"Prom. Últimos 10", f"{sim_live['mean_l10']}")
+                lk3.metric(f"Prom. Últimos 5", f"{sim_live['mean_l5']}")
+                lk4.metric("Hit Rate Últ. 5", f"{sim_live['hit_rate_l5']}%")
+
+                last10_df = df_live_p.head(10).iloc[::-1].copy()
+                last10_df["Juego"] = last10_df["Fecha"].str[5:] + " " + last10_df["Rival"]
+                fig_tl = go.Figure(
+                    go.Bar(
+                        x=last10_df["Juego"],
+                        y=last10_df[mkt_code],
+                        marker_color=["#10B981" if v > eval_line else "#EF4444" for v in last10_df[mkt_code]],
+                        text=last10_df[mkt_code],
+                        textposition="outside",
+                    )
+                )
+                fig_tl.add_hline(
+                    y=eval_line,
+                    line_dash="dash",
+                    line_color="#FBBF24",
+                    line_width=2.5,
+                    annotation_text=f"Línea: {eval_line}",
+                )
+                fig_tl.update_layout(
+                    title=f"Últimos 10 partidos de {found_p['name']} — {mkt_code} vs Línea {eval_line}",
+                    template="plotly_dark",
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(17,24,39,0.5)",
+                    height=330,
+                    margin=dict(l=15, r=15, t=45, b=20),
+                )
+                st.plotly_chart(fig_tl, use_container_width=True)
+
+    if auto_live_sync:
+        time.sleep(3)
+        st.rerun()
+
+# =========================================================
+# PESTAÑA 2: ANALIZADOR EXPERTO — 2 JUGADORES POR JUEGO (1 POR EQUIPO)
 # =========================================================
 with tab_expert_picks:
     st.markdown("### 🏆 Analizador Experto: Top 2 Jugadores por Juego (1 por Equipo)")
@@ -2743,7 +3043,7 @@ with tab_expert_picks:
                 st.toast(f"Pick de {chosen_row['Jugador']} guardado en Bitácora ROI / CLV.")
 
 # =========================================================
-# PESTAÑA 2: RADAR PRA DE LA JORNADA POR FECHA
+# PESTAÑA 3: RADAR PRA DE LA JORNADA POR FECHA
 # =========================================================
 with tab_daily_pra:
     st.markdown("### 🗓️ Radar PRA de la Jornada: Jugadores y Partidos por Fecha")
@@ -2883,7 +3183,7 @@ with tab_daily_pra:
             )
 
 # =========================================================
-# PESTAÑA 3: BUSCADOR DE TRIPLES (3PM) — MODELO POISSON
+# PESTAÑA 4: BUSCADOR DE TRIPLES (3PM) — MODELO POISSON
 # =========================================================
 with tab_3pm_finder:
     st.markdown("### 🎯 Buscador de Jugadores Más Probables de Triples (3PM)")
@@ -3060,7 +3360,7 @@ with tab_3pm_finder:
                         st.toast(f"Pick 3PM de {fila_3['Jugador']} guardado en Bitácora ROI / CLV.")
 
 # =========================================================
-# PESTAÑA 4: PROYECCIONES Y RADAR DE LOGROS (DD / TD)
+# PESTAÑA 5: PROYECCIONES Y RADAR DE LOGROS (DD / TD)
 # =========================================================
 with tab_profile_proj:
     st.markdown("### 📊 Promedios Generales vs. Forma Reciente (Últimos 5 Juegos)")
@@ -3182,7 +3482,7 @@ with tab_profile_proj:
         )
 
 # =========================================================
-# PESTAÑA 5: CONTEXTO DEL PARTIDO, LESIONES ON/OFF Y MONTE CARLO
+# PESTAÑA 6: CONTEXTO DEL PARTIDO, LESIONES ON/OFF Y MONTE CARLO
 # =========================================================
 with tab_context_mc:
     st.markdown("### 🏟️ Contexto del Partido: Líneas Vegas, Ajuste por Rival y Fatiga (B2B)")
@@ -3473,7 +3773,7 @@ with tab_context_mc:
         st.plotly_chart(fig_mc, use_container_width=True)
 
 # =========================================================
-# PESTAÑA 6: CORRELACIONES DE EQUIPO (SAME GAME PARLAY)
+# PESTAÑA 7: CORRELACIONES DE EQUIPO (SAME GAME PARLAY)
 # =========================================================
 with tab_sgp_corr:
     st.markdown("### 🔗 Matriz de Correlaciones del Equipo (Same Game Parlay / Combinadas)")
@@ -3528,7 +3828,7 @@ with tab_sgp_corr:
             st.dataframe(df_corr_pairs, use_container_width=True, hide_index=True)
 
 # =========================================================
-# PESTAÑA 7: ESCÁNER DE CUOTAS EV+ (NO-VIG) Y SIMULADOR MANUAL
+# PESTAÑA 8: ESCÁNER DE CUOTAS EV+ (NO-VIG) Y SIMULADOR MANUAL
 # =========================================================
 with tab_odds_ev:
     st.markdown("### 💰 Escáner de Cuotas y Detección de Errores (Value Bets / EV+ & No-Vig)")
@@ -3856,7 +4156,7 @@ with tab_odds_ev:
         st.plotly_chart(fig, use_container_width=True)
 
 # =========================================================
-# PESTAÑA 8: BITÁCORA DE RENDIMIENTO (ROI / CLV)
+# PESTAÑA 9: BITÁCORA DE RENDIMIENTO (ROI / CLV)
 # =========================================================
 with tab_journal:
     st.markdown("### 📒 Bitácora de Picks EV+ y Auditoría de Rendimiento (ROI & CLV)")
@@ -3980,7 +4280,7 @@ with tab_journal:
             )
 
 # =========================================================
-# PESTAÑA 9: GAME LOG COMPLETO Y EXPORTACIÓN CSV
+# PESTAÑA 10: GAME LOG COMPLETO Y EXPORTACIÓN CSV
 # =========================================================
 with tab_gamelog:
     st.markdown("### 📋 Registro Completo de Partidos (Game Log)")
