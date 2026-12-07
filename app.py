@@ -22,41 +22,162 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    .block-container {
-        padding-top: 1.4rem;
-        padding-bottom: 2rem;
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap');
+
+    html, body, [class*="css"] {
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }
+
+    /* Fondo principal con degradado sutil radial */
+    .stApp {
+        background: radial-gradient(circle at 12% 0%, #131C31 0%, #090D16 48%, #060911 100%);
+        color: #F3F4F6;
+    }
+
+    .block-container {
+        padding-top: 1.5rem;
+        padding-bottom: 2.5rem;
+        max-width: 1440px;
+    }
+
+    /* Sidebar elegante con borde fino */
+    section[data-testid="stSidebar"] {
+        background-color: #0B101B;
+        border-right: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    /* Tarjetas métricas estilo Terminal Cuantitativa */
     div[data-testid="stMetric"] {
-        background-color: rgba(28, 33, 48, 0.72);
+        background: linear-gradient(145deg, rgba(22, 30, 48, 0.85), rgba(13, 18, 30, 0.92));
         border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 14px;
+        padding: 14px 16px;
+        box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
+        transition: transform 0.18s ease, border-color 0.18s ease;
+    }
+    div[data-testid="stMetric"]:hover {
+        transform: translateY(-2px);
+        border-color: rgba(59, 130, 246, 0.45);
+    }
+    div[data-testid="stMetricLabel"] p {
+        font-size: 0.78rem !important;
+        font-weight: 600 !important;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: #9CA3AF !important;
+    }
+    div[data-testid="stMetricValue"] div {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 1.45rem !important;
+        font-weight: 700 !important;
+        color: #F9FAFB !important;
+    }
+
+    /* Navegación por pestañas estilo Píldora (Segmented Control) */
+    div[data-baseweb="tab-list"] {
+        background-color: rgba(17, 24, 39, 0.85);
+        padding: 6px;
+        border-radius: 12px;
+        border: 1px solid rgba(255, 255, 255, 0.07);
+        gap: 6px;
+        overflow-x: auto;
+    }
+    button[data-baseweb="tab"] {
+        border-radius: 8px !important;
+        padding: 8px 14px !important;
+        font-weight: 600 !important;
+        font-size: 0.84rem !important;
+        color: #9CA3AF !important;
+        border: none !important;
+        background: transparent !important;
+        transition: all 0.15s ease;
+    }
+    button[data-baseweb="tab"]:hover {
+        color: #F3F4F6 !important;
+        background: rgba(255, 255, 255, 0.05) !important;
+    }
+    button[data-baseweb="tab"][aria-selected="true"] {
+        background: linear-gradient(135deg, #2563EB 0%, #1D4ED8 100%) !important;
+        color: #FFFFFF !important;
+        box-shadow: 0 2px 10px rgba(37, 99, 235, 0.35);
+    }
+    div[data-baseweb="tab-highlight"] {
+        display: none !important;
+    }
+
+    /* Botones modernos */
+    .stButton > button {
         border-radius: 10px;
-        padding: 10px 14px;
+        font-weight: 600;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: rgba(30, 41, 59, 0.8);
+        color: #F3F4F6;
+        transition: all 0.18s ease;
+    }
+    .stButton > button:hover {
+        border-color: #3B82F6;
+        background: rgba(37, 99, 235, 0.25);
+        color: #FFFFFF;
+    }
+    .stButton > button[kind="primary"] {
+        background: linear-gradient(135deg, #10B981 0%, #059669 100%);
+        border: none;
+        color: #FFFFFF;
+        box-shadow: 0 4px 14px rgba(16, 185, 129, 0.3);
+    }
+
+    /* Tablas y DataFrames */
+    div[data-testid="stDataFrame"] {
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 12px;
+        overflow: hidden;
+    }
+
+    /* Hero Card del Jugador */
+    .player-hero-card {
+        background: linear-gradient(135deg, rgba(23, 32, 53, 0.92) 0%, rgba(13, 19, 33, 0.96) 100%);
+        border: 1px solid rgba(59, 130, 246, 0.22);
+        border-radius: 16px;
+        padding: 18px 22px;
+        margin-bottom: 1.2rem;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    }
+    .hero-pill {
+        display: inline-block;
+        background: rgba(59, 130, 246, 0.15);
+        color: #60A5FA;
+        border: 1px solid rgba(59, 130, 246, 0.35);
+        padding: 2px 10px;
+        border-radius: 999px;
+        font-size: 0.76rem;
+        font-weight: 600;
+        margin-right: 6px;
     }
     .badge-healthy {
-        background-color: rgba(0, 200, 83, 0.16);
-        color: #00E676;
-        border: 1px solid rgba(0, 230, 118, 0.4);
-        padding: 2px 9px;
+        background-color: rgba(16, 185, 129, 0.16);
+        color: #34D399;
+        border: 1px solid rgba(52, 211, 153, 0.4);
+        padding: 3px 10px;
         border-radius: 999px;
-        font-size: 0.80rem;
+        font-size: 0.78rem;
         font-weight: 600;
     }
     .badge-gtd {
-        background-color: rgba(255, 193, 7, 0.16);
-        color: #FFD54F;
-        border: 1px solid rgba(255, 213, 79, 0.45);
-        padding: 2px 9px;
+        background-color: rgba(245, 158, 11, 0.16);
+        color: #FBBF24;
+        border: 1px solid rgba(251, 191, 36, 0.45);
+        padding: 3px 10px;
         border-radius: 999px;
-        font-size: 0.80rem;
+        font-size: 0.78rem;
         font-weight: 600;
     }
     .badge-out {
-        background-color: rgba(255, 82, 82, 0.18);
-        color: #FF8A80;
-        border: 1px solid rgba(255, 138, 128, 0.45);
-        padding: 2px 9px;
+        background-color: rgba(239, 68, 68, 0.18);
+        color: #F87171;
+        border: 1px solid rgba(248, 113, 113, 0.45);
+        padding: 3px 10px;
         border-radius: 999px;
-        font-size: 0.80rem;
+        font-size: 0.78rem;
         font-weight: 600;
     }
     </style>
@@ -64,12 +185,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    )
-}
 
 NBA_TZ = ZoneInfo("America/New_York")
 
