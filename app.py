@@ -926,63 +926,6 @@ def resolve_player_from_query(query: str, directory: list[dict]) -> dict | None:
     return best_p
 
 
-def render_prediccion_partido_live(game_ctx: dict | None, def_profiles: dict) -> None:
-    """Renderiza el apartado 'Predicción Partido' en TikTok Live con lo esperado entre los equipos."""
-    st.markdown("---")
-    st.markdown("### 🎯 Predicción Partido")
-
-    if not game_ctx:
-        st.info("No hay un próximo partido programado en calendario para proyectar.")
-        return
-
-    home_abbr = game_ctx.get("home_abbr", "LOC")
-    away_abbr = game_ctx.get("away_abbr", "VIS")
-    home_prof = def_profiles.get(home_abbr, {})
-    away_prof = def_profiles.get(away_abbr, {})
-
-    h_w = home_prof.get("wins", 0)
-    h_l = home_prof.get("losses", 0)
-    a_w = away_prof.get("wins", 0)
-    a_l = away_prof.get("losses", 0)
-
-    wp_home = h_w / max(1, h_w + h_l) if (h_w + h_l) > 0 else 0.5
-    wp_away = a_w / max(1, a_w + a_l) if (a_w + a_l) > 0 else 0.5
-
-    prob_home = max(18.0, min(85.0, 56.0 + (wp_home - wp_away) * 72.0))
-    prob_away = round(100.0 - prob_home, 1)
-    prob_home = round(prob_home, 1)
-
-    total_est = float(game_ctx["over_under"]) if game_ctx.get("over_under") else round(
-        (home_prof.get("pace_index", 226.0) + away_prof.get("pace_index", 226.0)) / 2.0, 1
-    )
-    spread_pts = round((prob_home - 50.0) * 0.28, 1)
-    pts_home = round((total_est + spread_pts) / 2.0)
-    pts_away = round((total_est - spread_pts) / 2.0)
-    ganador = home_abbr if prob_home >= prob_away else away_abbr
-    spread_vegas = game_ctx.get("odds_details") or "N/D"
-
-    if abs(prob_home - prob_away) >= 18:
-        lectura = f"{ganador} parte con clara ventaja estadística para controlar el partido."
-    elif abs(prob_home - prob_away) >= 8:
-        lectura = f"Duelo competitivo con ligera ventaja para {ganador} en el cierre."
-    else:
-        lectura = "Partido muy parejo (50/50); se espera definición cerrada en el 4° cuarto."
-
-    with st.container(border=True):
-        st.markdown(f"**{away_abbr} @ {home_abbr}** — Favorito proyectado: **`{ganador}`**")
-        pc1, pc2, pc3, pc4 = st.columns(4)
-        pc1.metric(f"Win Prob {home_abbr}", f"{prob_home:.1f}%")
-        pc2.metric(f"Win Prob {away_abbr}", f"{prob_away:.1f}%")
-        pc3.metric("Marcador Proy.", f"{pts_away} - {pts_home}")
-        pc4.metric("Total Esperado (O/U)", f"{total_est}")
-        st.progress(min(1.0, max(0.0, prob_home / 100.0)))
-        st.caption(
-            f"📊 **Línea Vegas:** {spread_vegas} | "
-            f"🛡️ **Def {away_abbr}:** #{away_prof.get('def_rank', '?')} vs **Def {home_abbr}:** #{home_prof.get('def_rank', '?')} | "
-            f"💡 **Qué se espera:** {lectura}"
-        )
-
-
 def _fetch_gamelog_raw(athlete_id: str, season: int) -> pd.DataFrame:
     url = f"https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{athlete_id}/gamelog"
     try:
@@ -2433,7 +2376,7 @@ st.markdown(
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.8rem;">
         <div>
             <span style="font-size:0.75rem; font-weight:700; letter-spacing:0.12em; color:#60A5FA; text-transform:uppercase;">
-                NBA QUANT ENGINE • v2.7 LIVE EDITION
+                NBA QUANT ENGINE • v2.8 LIVE EDITION
             </span>
             <h1 style="margin:0; font-size:1.75rem; font-weight:800; letter-spacing:-0.02em; color:#F9FAFB;">
                 🏀 NBA Analytics & TikTok Live Center
@@ -2699,6 +2642,7 @@ st.markdown("</div>", unsafe_allow_html=True)
 # ---------------------------------------------------------
 (
     tab_tiktok_live,
+    tab_match_preds,
     tab_expert_picks,
     tab_daily_pra,
     tab_3pm_finder,
@@ -2711,6 +2655,7 @@ st.markdown("</div>", unsafe_allow_html=True)
 ) = st.tabs(
     [
         "🔴 TikTok Live (En Vivo)",
+        "🎯 Predicción Partido",
         "🏆 Selecciones Élite (2 por Juego)",
         "🗓️ Radar PRA Jornada",
         "🎯 Buscador 3PM (Triples)",
@@ -2816,7 +2761,6 @@ with tab_tiktok_live:
         with st.spinner("Consultando base de datos NBA en vivo..."):
             global_dir = build_global_player_directory()
 
-        # Control de permanencia en pantalla cuando la escucha automática está activa
         if "tl_shown_id" not in st.session_state:
             st.session_state["tl_shown_id"] = chat_queue[0]["id"]
             st.session_state["tl_shown_ts"] = time.time()
@@ -2970,15 +2914,110 @@ with tab_tiktok_live:
                 )
                 st.plotly_chart(fig_tl, use_container_width=True)
 
-                # NUEVO APARTADO: Predicción Partido
-                render_prediccion_partido_live(p_next_g, def_profiles_global)
-
     if auto_live_sync:
         time.sleep(3)
         st.rerun()
 
 # =========================================================
-# PESTAÑA 2: ANALIZADOR EXPERTO — 2 JUGADORES POR JUEGO (1 POR EQUIPO)
+# PESTAÑA 2: PREDICCIÓN DE PARTIDOS DE LA JORNADA
+# =========================================================
+with tab_match_preds:
+    st.markdown("### 🎯 Predicción de Partidos — Cartelera NBA")
+    st.caption(
+        "Proyección del ganador probable, marcador estimado y total esperado (O/U) para cada partido de la jornada, "
+        "combinando récord actual, ventaja de localía, eficiencia defensiva/pace (ESPN) y líneas Vegas."
+    )
+
+    mp_c1, mp_c2 = st.columns([1.4, 0.6])
+    with mp_c1:
+        mp_date = st.date_input(
+            "Fecha de la cartelera",
+            value=selected_context_date,
+            key="mp_date_picker",
+        )
+    with mp_c2:
+        st.write("")
+        if st.button("🔄 Actualizar", key="refresh_mp_board", use_container_width=True):
+            fetch_scoreboard_by_date.clear()
+            fetch_team_defensive_profiles.clear()
+
+    mp_date_str = mp_date.strftime("%Y%m%d")
+    mp_games = fetch_scoreboard_by_date(mp_date_str)
+
+    if not mp_games:
+        st.info(f"📅 No hay partidos programados en ESPN para el **{mp_date.strftime('%Y-%m-%d')}**.")
+    else:
+        summary_rows = []
+
+        for g in mp_games:
+            home_abbr = g.get("home_abbr", "LOC")
+            away_abbr = g.get("away_abbr", "VIS")
+            home_prof = def_profiles_global.get(home_abbr, {})
+            away_prof = def_profiles_global.get(away_abbr, {})
+
+            h_w, h_l = home_prof.get("wins", 0), home_prof.get("losses", 0)
+            a_w, a_l = away_prof.get("wins", 0), away_prof.get("losses", 0)
+
+            wp_home = h_w / max(1, h_w + h_l) if (h_w + h_l) > 0 else 0.5
+            wp_away = a_w / max(1, a_w + a_l) if (a_w + a_l) > 0 else 0.5
+
+            prob_home = max(18.0, min(85.0, 56.0 + (wp_home - wp_away) * 72.0))
+            prob_away = round(100.0 - prob_home, 1)
+            prob_home = round(prob_home, 1)
+
+            total_est = float(g["over_under"]) if g.get("over_under") else round(
+                (home_prof.get("pace_index", 226.0) + away_prof.get("pace_index", 226.0)) / 2.0, 1
+            )
+            spread_pts = round((prob_home - 50.0) * 0.28, 1)
+            pts_home = round((total_est + spread_pts) / 2.0)
+            pts_away = round((total_est - spread_pts) / 2.0)
+            ganador = home_abbr if prob_home >= prob_away else away_abbr
+            conf_ganador = prob_home if prob_home >= prob_away else prob_away
+            spread_vegas = g.get("odds_details") or "N/D"
+
+            if abs(prob_home - prob_away) >= 18:
+                lectura = f"{ganador} parte con clara ventaja estadística para controlar el partido."
+            elif abs(prob_home - prob_away) >= 8:
+                lectura = f"Duelo competitivo con ligera ventaja para {ganador} en el cierre."
+            else:
+                lectura = "Partido muy parejo (50/50); se espera definición cerrada en el 4° cuarto."
+
+            summary_rows.append({
+                "Partido": g["matchup"],
+                "Estado / Hora": g["status_detail"],
+                "Favorito": ganador,
+                "Prob. Favorito (%)": conf_ganador,
+                f"Win% {away_abbr} / {home_abbr}": f"{prob_away:.1f}% / {prob_home:.1f}%",
+                "Marcador Proy.": f"{pts_away} - {pts_home}",
+                "Total O/U": total_est,
+                "Línea Vegas": spread_vegas,
+                "Def (VIS vs LOC)": f"#{away_prof.get('def_rank', '?')} vs #{home_prof.get('def_rank', '?')}",
+            })
+
+            with st.container(border=True):
+                st.markdown(
+                    f"**{g['matchup']}** &nbsp; `({g['status_detail']})` &nbsp;—&nbsp; "
+                    f"Favorito proyectado: **`{ganador}` ({conf_ganador:.1f}%)**"
+                )
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric(f"{away_abbr} ({a_w}-{a_l})", f"{prob_away:.1f}%")
+                c2.metric(f"{home_abbr} ({h_w}-{h_l})", f"{prob_home:.1f}%")
+                c3.metric("Marcador Proy.", f"{pts_away} - {pts_home}")
+                c4.metric("Total Esperado (O/U)", f"{total_est}")
+                st.progress(min(1.0, max(0.0, prob_home / 100.0)))
+                st.caption(
+                    f"📊 **Línea Vegas:** {spread_vegas} | "
+                    f"🛡️ **Def {away_abbr}:** #{away_prof.get('def_rank', '?')} vs **Def {home_abbr}:** #{home_prof.get('def_rank', '?')} | "
+                    f"⚡ **Pace:** #{away_prof.get('pace_rank', '?')} vs #{home_prof.get('pace_rank', '?')} | "
+                    f"💡 {lectura}"
+                )
+
+        st.divider()
+        st.markdown("#### 📋 Resumen Ejecutivo de Predicciones de la Jornada")
+        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+
+# =========================================================
+# PESTAÑA 3: ANALIZADOR EXPERTO — 2 JUGADORES POR JUEGO (1 POR EQUIPO)
 # =========================================================
 with tab_expert_picks:
     st.markdown("### 🏆 Analizador Experto: Top 2 Jugadores por Juego (1 por Equipo)")
@@ -3134,7 +3173,7 @@ with tab_expert_picks:
                 st.toast(f"Pick de {chosen_row['Jugador']} guardado en Bitácora ROI / CLV.")
 
 # =========================================================
-# PESTAÑA 3: RADAR PRA DE LA JORNADA POR FECHA
+# PESTAÑA 4: RADAR PRA DE LA JORNADA POR FECHA
 # =========================================================
 with tab_daily_pra:
     st.markdown("### 🗓️ Radar PRA de la Jornada: Jugadores y Partidos por Fecha")
@@ -3274,7 +3313,7 @@ with tab_daily_pra:
             )
 
 # =========================================================
-# PESTAÑA 4: BUSCADOR DE TRIPLES (3PM) — MODELO POISSON
+# PESTAÑA 5: BUSCADOR DE TRIPLES (3PM) — MODELO POISSON
 # =========================================================
 with tab_3pm_finder:
     st.markdown("### 🎯 Buscador de Jugadores Más Probables de Triples (3PM)")
@@ -3451,7 +3490,7 @@ with tab_3pm_finder:
                         st.toast(f"Pick 3PM de {fila_3['Jugador']} guardado en Bitácora ROI / CLV.")
 
 # =========================================================
-# PESTAÑA 5: PROYECCIONES Y RADAR DE LOGROS (DD / TD)
+# PESTAÑA 6: PROYECCIONES Y RADAR DE LOGROS (DD / TD)
 # =========================================================
 with tab_profile_proj:
     st.markdown("### 📊 Promedios Generales vs. Forma Reciente (Últimos 5 Juegos)")
@@ -3573,7 +3612,7 @@ with tab_profile_proj:
         )
 
 # =========================================================
-# PESTAÑA 6: CONTEXTO DEL PARTIDO, LESIONES ON/OFF Y MONTE CARLO
+# PESTAÑA 7: CONTEXTO DEL PARTIDO, LESIONES ON/OFF Y MONTE CARLO
 # =========================================================
 with tab_context_mc:
     st.markdown("### 🏟️ Contexto del Partido: Líneas Vegas, Ajuste por Rival y Fatiga (B2B)")
@@ -3864,7 +3903,7 @@ with tab_context_mc:
         st.plotly_chart(fig_mc, use_container_width=True)
 
 # =========================================================
-# PESTAÑA 7: CORRELACIONES DE EQUIPO (SAME GAME PARLAY)
+# PESTAÑA 8: CORRELACIONES DE EQUIPO (SAME GAME PARLAY)
 # =========================================================
 with tab_sgp_corr:
     st.markdown("### 🔗 Matriz de Correlaciones del Equipo (Same Game Parlay / Combinadas)")
@@ -3919,7 +3958,7 @@ with tab_sgp_corr:
             st.dataframe(df_corr_pairs, use_container_width=True, hide_index=True)
 
 # =========================================================
-# PESTAÑA 8: ESCÁNER DE CUOTAS EV+ (NO-VIG) Y SIMULADOR MANUAL
+# PESTAÑA 9: ESCÁNER DE CUOTAS EV+ (NO-VIG) Y SIMULADOR MANUAL
 # =========================================================
 with tab_odds_ev:
     st.markdown("### 💰 Escáner de Cuotas y Detección de Errores (Value Bets / EV+ & No-Vig)")
@@ -4247,7 +4286,7 @@ with tab_odds_ev:
         st.plotly_chart(fig, use_container_width=True)
 
 # =========================================================
-# PESTAÑA 9: BITÁCORA DE RENDIMIENTO (ROI / CLV)
+# PESTAÑA 10: BITÁCORA DE RENDIMIENTO (ROI / CLV)
 # =========================================================
 with tab_journal:
     st.markdown("### 📒 Bitácora de Picks EV+ y Auditoría de Rendimiento (ROI & CLV)")
@@ -4371,7 +4410,7 @@ with tab_journal:
             )
 
 # =========================================================
-# PESTAÑA 10: GAME LOG COMPLETO Y EXPORTACIÓN CSV
+# PESTAÑA 11: GAME LOG COMPLETO Y EXPORTACIÓN CSV
 # =========================================================
 with tab_gamelog:
     st.markdown("### 📋 Registro Completo de Partidos (Game Log)")
